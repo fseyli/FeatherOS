@@ -1,0 +1,20 @@
+[package]
+name = "feather-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Feather OS shared core: agent protocol, command policy, config renderers"
+license = "MIT"
+
+[dependencies]
+sysinfo = "0.37"
+base64 = "0.22"
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["process", "io-util", "time", "fs", "net", "macros", "rt", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Runs inside the mkosi build chroot to install Feather OS binaries, units,
+# RAUC slot config, /DATA defaults, and optional OpenZFS MOK signing.
+set -Eeuo pipefail
+
+BIN_DIR="${SRCDIR:-/work/src}/backend/target/release"
+OS_BUILDER_DIR="${SRCDIR:-/work/src}/os-builder"
+
+for bin in feather-daemon feather-agent feather; do
+  if [[ -x "$BIN_DIR/$bin" ]]; then
+    install -m 0755 "$BIN_DIR/$bin" "/usr/local/bin/$bin"
+  else
+    echo "Missing $bin" >&2; exit 1
+  fi
+done
+
+# Unprivileged web service account
+getent group feather >/dev/null || groupadd --system feather
+getent passwd feather >/dev/null || useradd --system --gid feather --no-create-home --home-dir /var/lib/featheros --shell /usr/sbin/nologin feather
+if id -nG feather | tr " " "\n" | grep -qx docker; then
+  gpasswd -d feather docker
+fi
+
+# Config & systemd units
+install -d -m 0755 /etc/featheros /etc/rauc /etc/systemd/system/caddy.service.d /etc/exports.d
+install -m 0644 "$OS_BUILDER_DIR/config.example.toml" /etc/featheros/config.toml
+grep -q '^\[agent\]' /etc/featheros/config.toml || printf '\n[agent]\nmode = "socket"\n' >> /etc/featheros/config.toml
+install -m 0644 "$OS_BUILDER_DIR/featheros.service" /etc/systemd/system/featheros.service
+# Offline GeoNames place list for Feather Gallery (packages come from mkosi.conf).
+[[ -f "$OS_BUILDER_DIR/media-extras.sh" ]] && bash "$OS_BUILDER_DIR/media-extras.sh" --no-packages || true
+install -m 0644 "$OS_BUILDER_DIR/feather-agent.service" /etc/systemd/system/feather-agent.service
+install -m 0644 "$OS_BUILDER_DIR/mkosi/feather-rescue-healthcheck.service" /etc/systemd/system/feather-rescue-healthcheck.service
+
+cat > /etc/systemd/system/caddy.service.d/feather.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/caddy run --environ --resume
+ExecReload=
+EOF
+
+if [[ -f /etc/samba/smb.conf ]] && ! grep -q 'feather-shares.conf' /etc/samba/smb.conf; then
+  touch /etc/samba/feather-shares.conf
+  printf '\n# Added by Feather OS\ninclude = /etc/samba/feather-shares.conf\n' >> /etc/samba/smb.conf
+fi
+
+# RAUC A/B slot layout (ready for M4 signed updates)
+cat > /etc/rauc/system.conf <<'EOF'
+[system]
+compatible=feather-os-x86_64
+bootloader=grub
+grubenv=/efi/EFI/feather/grubenv
+
+[keyring]
+path=/etc/rauc/feather-release.pem
+
+[slot.rootfs.0]
+device=/dev/disk/by-partlabel/feather-a
+type=raw
+bootname=A
+
+[slot.rootfs.1]
+device=/dev/disk/by-partlabel/feather-b
+type=raw
+bootname=B
+
+[slot.recovery.0]
+device=/dev/disk/by-partlabel/feather-recovery
+type=raw
+readonly=true
+EOF
+
+printf 'PARTLABEL=FEATHER-ESP /efi vfat umask=0077 0 2\n' >> /etc/fstab
+install -Dm644 "$OS_BUILDER_DIR/avahi-feather.service" /etc/avahi/services/feather.service
+cat > /etc/tmpfiles.d/feather-state.conf <<'EOF'
+d /var/lib/featheros 0700 feather feather -
+Z /var/lib/featheros - feather feather -
+d /DATA/AppData 0775 feather feather -
+d /DATA/Media 0775 feather feather -
+d /DATA/Backups 0775 feather feather -
+d /DATA/Documents 0775 feather feather -
+d /DATA/Downloads 0775 feather feather -
+d /DATA/Gallery 0775 feather feather -
+d /DATA/Media/Movies 0775 feather feather -
+d "/DATA/Media/TV Shows" 0775 feather feather -
+d /DATA/Media/Music 0775 feather feather -
+EOF
+install -d /etc/systemd/network
+printf '[Match]\nName=en* eth*\n[Network]\nDHCP=yes\n' > /etc/systemd/network/80-feather-dhcp.network
+# ZimaOS/CasaOS-compatible /DATA layout
+install -d -m 0755 /DATA
+for dir in AppData Media "Media/Movies" "Media/TV Shows" "Media/Music" Gallery Documents Downloads Backups; do
+  install -d -m 0775 "/DATA/$dir"
+done
+
+# Optional Secure Boot MOK signing for out-of-tree OpenZFS kernel modules.
+# Keys come from CI secrets / environment only — never committed to git.
+if [[ -n "${FEATHER_MOK_KEY:-}" && -n "${FEATHER_MOK_CERT:-}" && -f "$FEATHER_MOK_KEY" && -f "$FEATHER_MOK_CERT" ]]; then
+  SIGN_FILE="$(find /usr/lib/linux-kbuild-* -name sign-file -type f 2>/dev/null | head -n1 || true)"
+  if [[ -n "$SIGN_FILE" ]]; then
+    while IFS= read -r mod; do
+      "$SIGN_FILE" sha256 "$FEATHER_MOK_KEY" "$FEATHER_MOK_CERT" "$mod"
+    done < <(find /lib/modules -name 'zfs.ko*' -o -name 'spl.ko*')
+  fi
+fi
+
+systemctl enable systemd-networkd systemd-resolved avahi-daemon feather-agent featheros feather-rescue-healthcheck
+for service in docker caddy smbd nmbd nfs-server smartmontools; do
+    systemctl enable "$service"
+done

@@ -1,0 +1,42 @@
+[Unit]
+Description=Feather OS web service (web desktop and API on :8080 / :8443)
+Documentation=https://github.com/featheros/feather-os
+After=network-online.target docker.service feather-agent.service
+Wants=network-online.target feather-agent.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/feather-daemon --config /etc/featheros/config.toml
+Restart=on-failure
+RestartSec=3
+# Unprivileged: system changes go to feather-agent, and Docker API calls
+# go through feather-agent's policy-enforcing proxy at
+# /run/feather/docker-proxy.sock (no `docker` group membership required).
+User=feather
+Group=feather
+# GPU render node for hardware video encoding (Gallery, Movies).
+SupplementaryGroups=render video
+Environment=RUST_LOG=info
+Environment=DOCKER_HOST=unix:///run/feather/docker-proxy.sock
+StateDirectory=featheros
+StateDirectoryMode=0700
+ConfigurationDirectory=featheros
+LimitNOFILE=65536
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/DATA
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

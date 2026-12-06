@@ -1,0 +1,45 @@
+# /etc/featheros/config.toml — every key is optional.
+
+# Management UI and API. Ports 80 and 443 are refused on purpose: they stay
+# free for websites and reverse proxies hosted on the server.
+http_bind = "0.0.0.0:8080"
+https_bind = "0.0.0.0:8443"
+https_enabled = true
+
+# Database, session secret and generated TLS certificate live here.
+data_dir = "/var/lib/featheros"
+
+# Telemetry sampling interval for the live dashboard (250–60000 ms).
+# Name shown for this server in the apps (default: the machine's hostname).
+# server_name = "feather-home"
+telemetry_interval_ms = 1500
+
+# How long a browser session lasts before signing in again.
+session_ttl_hours = 168
+
+# Set to true when the UI is only ever reached over HTTPS.
+cookie_secure = false
+
+# App data, media library and the root of the web file manager.
+apps_data_dir = "/DATA/AppData"
+media_dir = "/DATA/Media"
+files_root = "/DATA"
+
+# Caddy's admin API, used to publish reverse proxy routes.
+caddy_admin_url = "http://127.0.0.1:2019"
+
+# Passed to app containers as PUID/PGID/TZ (TZ is detected when unset).
+puid = 1000
+pgid = 1000
+# timezone = "Europe/London"
+
+[agent]
+# socket: privileged operations go to feather-agent (normal installs).
+# embedded: the web service performs them itself and must then run as root.
+mode = "socket"
+socket = "/run/feather/agent.sock"
+
+[tls]
+# Leave unset to use a self-signed certificate generated on first start.
+# cert_path = "/etc/featheros/tls/fullchain.pem"
+# key_path  = "/etc/featheros/tls/privkey.pem"

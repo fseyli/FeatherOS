@@ -1,0 +1,218 @@
+{
+  "$description": "Feather OS design tokens (v3). Single source of truth: run `node tools/gen-tokens.mjs` to regenerate frontend/src/tokens.css, windows-client/src/tokens.css and the Android FeatherTokens.kt.",
+  "color": {
+    "light": {
+      "win": "#F3F2EF",
+      "bg": "#EDECE8",
+      "surface": "#FFFFFF",
+      "surface-2": "#F6F5F2",
+      "surface-3": "#EFEEEA",
+      "track": "#E2E1DC",
+      "line": "#E6E4DF",
+      "line-strong": "#CFCDC6",
+      "text": "#171716",
+      "text-2": "#4A4945",
+      "muted": "#64635E",
+      "ink": "#171716",
+      "ink-2": "#2A2A28",
+      "ink-3": "#3A3A37",
+      "on-ink": "#FFFFFF",
+      "on-ink-2": "#CFCDC6",
+      "on-ink-muted": "#A9A8A2",
+      "fill": "#171716",
+      "on-fill": "#FFFFFF",
+      "good": "#3F8F63",
+      "good-soft": "#DDE9E2",
+      "good-ink": "#2F6A52",
+      "good-on-ink": "#8FC9A6",
+      "warn": "#C98A45",
+      "warn-soft": "#F1E6D6",
+      "warn-softer": "#FBF5EC",
+      "warn-ink": "#6E4712",
+      "warn-ink-2": "#8A5A1F",
+      "warn-on-ink": "#F0C995",
+      "bad": "#B0483F",
+      "bad-soft": "#F2E1E3",
+      "bad-ink": "#8E3B4A",
+      "sage": "#DDE9E2",
+      "sage-ink": "#2F6A52",
+      "sky": "#DDE6EF",
+      "sky-ink": "#2F5578",
+      "sand": "#F1E6D6",
+      "sand-ink": "#8A5A1F",
+      "lav": "#E6E4F4",
+      "lav-ink": "#4A4E9C",
+      "rose": "#F2E1E3",
+      "rose-ink": "#8E3B4A",
+      "accent-on-ink": "#9CC3AE",
+      "ring": "rgba(23,23,22,0.06)",
+      "ring-strong": "rgba(23,23,22,0.10)",
+      "glass": "rgba(255,255,255,0.92)",
+      "shadow": "rgba(23,23,22,0.08)",
+      "scroll": "#D2D0C9"
+    },
+    "dark": {
+      "win": "#0F0F0F",
+      "bg": "#0A0A0A",
+      "surface": "#141414",
+      "surface-2": "#1B1B1B",
+      "surface-3": "#222222",
+      "track": "#1F1F1F",
+      "line": "#262626",
+      "line-strong": "#3A3A3A",
+      "text": "#F2F1EE",
+      "text-2": "#C9C8C3",
+      "muted": "#9B9A95",
+      "ink": "#000000",
+      "ink-2": "#1A1A1A",
+      "ink-3": "#2C2C2C",
+      "on-ink": "#FFFFFF",
+      "on-ink-2": "#CFCDC6",
+      "on-ink-muted": "#9B9A95",
+      "fill": "#F2F1EE",
+      "on-fill": "#0A0A0A",
+      "good": "#52A878",
+      "good-soft": "#17241D",
+      "good-ink": "#8FC9A6",
+      "good-on-ink": "#8FC9A6",
+      "warn": "#D39A55",
+      "warn-soft": "#2A2117",
+      "warn-softer": "#1F1A13",
+      "warn-ink": "#E0B987",
+      "warn-ink-2": "#E0B987",
+      "warn-on-ink": "#F0C995",
+      "bad": "#D0665D",
+      "bad-soft": "#2B1C1F",
+      "bad-ink": "#E3A3AE",
+      "sage": "#17241D",
+      "sage-ink": "#8FC9A6",
+      "sky": "#16202A",
+      "sky-ink": "#9DB8D6",
+      "sand": "#2A2117",
+      "sand-ink": "#E0B987",
+      "lav": "#1F1E2B",
+      "lav-ink": "#B3B5E8",
+      "rose": "#2B1C1F",
+      "rose-ink": "#E3A3AE",
+      "accent-on-ink": "#9CC3AE",
+      "ring": "rgba(255,255,255,0.07)",
+      "ring-strong": "rgba(255,255,255,0.12)",
+      "glass": "rgba(20,20,20,0.88)",
+      "shadow": "rgba(0,0,0,0.50)",
+      "scroll": "#3A3A3A"
+    }
+  },
+  "radius": {
+    "xs": 8,
+    "sm": 12,
+    "md": 14,
+    "lg": 18,
+    "tile": 22,
+    "card-mobile": 24,
+    "card": 28,
+    "pill": 999
+  },
+  "space": {
+    "1": 4,
+    "2": 8,
+    "3": 12,
+    "4": 16,
+    "5": 20,
+    "6": 24,
+    "7": 28,
+    "8": 32,
+    "10": 40
+  },
+  "type": {
+    "display": {
+      "size": 44,
+      "weight": 600,
+      "tracking": -0.035
+    },
+    "title-mobile": {
+      "size": 34,
+      "weight": 600,
+      "tracking": -0.03
+    },
+    "title-app": {
+      "size": 30,
+      "weight": 600,
+      "tracking": -0.03
+    },
+    "heading": {
+      "size": 22,
+      "weight": 600,
+      "tracking": -0.02
+    },
+    "card-heading": {
+      "size": 17,
+      "weight": 600,
+      "tracking": -0.01
+    },
+    "stat": {
+      "size": 32,
+      "weight": 600,
+      "tracking": -0.03
+    },
+    "body": {
+      "size": 14,
+      "weight": 400,
+      "tracking": 0
+    },
+    "caption": {
+      "size": 13,
+      "weight": 400,
+      "tracking": 0
+    },
+    "label": {
+      "size": 12,
+      "weight": 600,
+      "tracking": 0.05
+    },
+    "micro": {
+      "size": 11,
+      "weight": 500,
+      "tracking": 0
+    }
+  },
+  "motion": {
+    "fast": 150,
+    "base": 220,
+    "slow": 320,
+    "chart": 900,
+    "ring": 1100,
+    "stagger": 55,
+    "ease-out": [
+      0.23,
+      1,
+      0.32,
+      1
+    ],
+    "ease-io": [
+      0.77,
+      0,
+      0.175,
+      1
+    ],
+    "ease-drawer": [
+      0.32,
+      0.72,
+      0,
+      1
+    ]
+  },
+  "icon": {
+    "sizes": [
+      16,
+      18,
+      20,
+      24
+    ],
+    "stroke": {
+      "16": 2,
+      "18": 1.9,
+      "20": 1.8,
+      "24": 1.8
+    }
+  }
+}

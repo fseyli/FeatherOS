@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ splash: the Feather tile on the v3 ground. -->
+    <style name="Theme.FeatherClient" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#EDECE8</item>
+        <item name="android:statusBarColor">#EDECE8</item>
+        <item name="android:navigationBarColor">#EDECE8</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowSplashScreenBackground">#EDECE8</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_feather_foreground</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#171716</item>
+    </style>
+</resources>

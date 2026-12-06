@@ -1,0 +1,9 @@
+/backend/target/
+/frontend/node_modules/
+/frontend/dist/
+feather-data/
+*.db
+*.db-wal
+*.db-shm
+
+/os-builder/dist/

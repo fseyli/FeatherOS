@@ -1,0 +1,20 @@
+#!/bin/sh
+# Signed with the RAUC bundle. The boot chooser is activated by RAUC only
+# after this hook has installed the kernel matching the inactive filesystem.
+set -eu
+[ "$1" = slot-post-install ] || exit 0
+case "$RAUC_SLOT_BOOTNAME" in A|B) ;; *) echo "Unexpected boot slot" >&2; exit 1;; esac
+mountpoint -q /efi
+src=$(mktemp -d)
+trap 'umount "$src"; rmdir "$src"' EXIT
+mount -t erofs -o ro "$RAUC_SLOT_DEVICE" "$src"
+dst="/efi/boot/$RAUC_SLOT_BOOTNAME"
+mkdir -p "$dst"
+set -- "$src"/boot/vmlinuz-*
+[ "$#" -eq 1 ] && [ -f "$1" ] || exit 1
+version=$(basename "$1" | cut -c9-)
+cp "$1" "$dst/vmlinuz.new"
+cp "$src/boot/initrd.img-$version" "$dst/initrd.img.new"
+mv "$dst/vmlinuz.new" "$dst/vmlinuz"
+mv "$dst/initrd.img.new" "$dst/initrd.img"
+sync -f "$dst"

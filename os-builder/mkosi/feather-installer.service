@@ -1,0 +1,15 @@
+[Unit]
+Description=Feather OS Standalone Installer API and Web UI
+After=network-online.target avahi-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/feather-installer --bind 0.0.0.0:8088 --image-dir /usr/share/feather-image --state-dir /run/feather-installer
+Restart=always
+RestartSec=2
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+#!/bin/sh
+# live-build chroot hook: turns the image into Feather OS. Runs inside the
+# image after all packages are installed; the Debian installer later copies
+# this system to the target disk as-is.
+set -e
+
+# Build the OpenZFS module for the image's kernel (not the build host's).
+for kdir in /lib/modules/*; do
+  kver="$(basename "$kdir")"
+  if [ -d "/usr/src/linux-headers-$kver" ]; then
+    dkms autoinstall -k "$kver" || true
+  fi
+done
+
+/usr/local/lib/feather/install.sh --image \
+  --binary /usr/local/bin/feather-daemon
+
+# The live session should not keep state between boots of the USB stick;
+# installed systems create their database and secrets on first start.
+rm -rf /var/lib/featheros
+
+# Branding for the console and SSH logins.
+cat > /etc/update-motd.d/10-feather <<'EOF'
+#!/bin/sh
+ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") print $(i+1)}')
+printf '\n  Feather OS web desktop: http://%s:8080\n\n' "${ip:-<this-server>}"
+EOF
+chmod 0755 /etc/update-motd.d/10-feather
+
+apt-get clean

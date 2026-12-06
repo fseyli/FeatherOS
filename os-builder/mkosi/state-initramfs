@@ -1,0 +1,21 @@
+#!/bin/sh
+# local-bottom runs after initramfs-tools mounts the immutable root.
+set -eu
+case "$1" in prereqs) exit 0;; esac
+. /scripts/functions
+case " $(cat /proc/cmdline) " in *" feather.recovery=1 "*) exit 0;; esac
+state="$rootmnt/feather-state"
+device=/dev/disk/by-partlabel/feather-state
+if [ "$(blkid -s TYPE -o value "$device")" = crypto_LUKS ]; then
+    /lib/systemd/systemd-cryptsetup attach feather-state "$device" - tpm2-device=auto ||
+        cryptsetup open "$device" feather-state || panic "Cannot unlock Feather state"
+    device=/dev/mapper/feather-state
+fi
+mount -t ext4 "$device" "$state" || panic "Cannot mount Feather state"
+for dir in etc var; do
+    mkdir -p "$state/$dir" "$state/work-$dir"
+    mount -t overlay overlay -o "lowerdir=$rootmnt/$dir,upperdir=$state/$dir,workdir=$state/work-$dir" "$rootmnt/$dir" ||
+        panic "Cannot mount writable $dir"
+done
+mkdir -p "$state/DATA"
+mount --bind "$state/DATA" "$rootmnt/DATA" || panic "Cannot mount /DATA"

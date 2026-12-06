@@ -1,0 +1,37 @@
+name: Verify installer and recovery
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  disposable-vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build embedded desktops and Linux binaries
+        run: |
+          (cd frontend && npm ci && npm run build)
+          (cd backend && cargo build --workspace --locked --release)
+      - name: Build and boot the candidate in a disposable test environment
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -w /src debian:trixie bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y mkosi systemd-container systemd-ukify systemd-repart bubblewrap debian-archive-keyring erofs-utils dosfstools mtools util-linux qemu-utils qemu-system-x86 ovmf python3 openssl rauc squashfs-tools cryptsetup-bin zstd grub-efi-amd64-bin grub-pc-bin
+            keys=$(mktemp -d)
+            export FEATHER_RAUC_KEY="$keys/test.key" FEATHER_RAUC_CERT="$keys/test.pem"
+            openssl req -new -x509 -newkey rsa:3072 -nodes -days 2 -subj /CN=Feather-VM-test -keyout "$FEATHER_RAUC_KEY" -out "$FEATHER_RAUC_CERT"
+            bash os-builder/mkosi/build-image.sh --skip-build
+            bash os-builder/mkosi/build-rauc-bundle.sh --version vm-test --rootfs os-builder/dist/feather-system.erofs
+            python3 os-builder/tests/release_vm.py --image os-builder/dist/feather-installer.raw --bundle os-builder/dist/feather-os-vm-test-amd64.raucb
+          '

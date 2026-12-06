@@ -1,0 +1,66 @@
+[package]
+name = "feather-daemon"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Feather OS system daemon: API, telemetry and embedded web desktop"
+license = "MIT"
+
+[dependencies]
+feather-core = { path = "crates/feather-core" }
+anyhow = "1"
+base64 = "0.22"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+bollard = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+jsonwebtoken = "9"
+mime_guess = "2"
+portable-pty = "0.9"
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "stream"] }
+rcgen ={ version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+ring = "0.17"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+subtle = "2"
+sysinfo = "0.37"
+thiserror = "2"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["trace", "compression-gzip", "set-header", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
+tar = "0.4"
+flate2 = "1"
+tracing = "0.1"
+utoipa = { version = "5", features = ["axum_extras"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+yaml_serde = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+nom-exif = "2"
+lofty = "0.22"
+notify = "8"
+blake3 = "1"
+libc = "0.2"
+md-5 = "0.10"
+serde_urlencoded = "0.7"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
+
+[workspace]
+members = [".", "crates/feather-core", "crates/feather-agent", "crates/feather-cli", "crates/feather-installer"]
+resolver = "3"

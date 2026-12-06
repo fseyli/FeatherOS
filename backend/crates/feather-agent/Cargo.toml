@@ -1,0 +1,16 @@
+[package]
+name = "feather-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Feather OS privileged agent: performs policy-checked system operations for the web service"
+license = "MIT"
+
+[target.'cfg(unix)'.dependencies]
+anyhow = "1"
+feather-core = { path = "../feather-core" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

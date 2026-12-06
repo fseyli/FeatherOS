@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs inside the mkosi installer profile chroot.
+set -Eeuo pipefail
+
+BIN_DIR="${SRCDIR:-/work/src}/backend/target/release"
+MKOSI_DIR="${SRCDIR:-/work/src}/os-builder/mkosi"
+install -m 0755 "$BIN_DIR/feather-installer" /usr/local/bin/feather-installer
+
+install -m 0644 "$MKOSI_DIR/feather-installer.service" /etc/systemd/system/feather-installer.service
+install -m 0644 "$MKOSI_DIR/feather-installer-kiosk.service" /etc/systemd/system/feather-installer-kiosk.service
+
+test -s /usr/share/feather-image/SHA256SUMS.sig
+install -d /etc/systemd/network /etc/avahi/services
+cat > /etc/avahi/services/feather-installer.service <<'EOF'
+<service-group><name replace-wildcards="yes">Feather Installer on %h</name><service><type>_http._tcp</type><port>8088</port></service></service-group>
+EOF
+printf '[Match]\nName=en* eth*\n[Network]\nDHCP=yes\n' > /etc/systemd/network/80-feather-dhcp.network
+systemctl enable systemd-networkd systemd-resolved avahi-daemon feather-installer feather-installer-kiosk >/dev/null

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+case "$1" in prereqs) exit 0;; esac
+. /usr/share/initramfs-tools/hook-functions
+manual_add_modules overlay
+manual_add_modules erofs
+manual_add_modules ext4
+copy_exec /usr/sbin/blkid
+copy_exec /usr/sbin/cryptsetup
+if [ -x /lib/systemd/systemd-cryptsetup ]; then copy_exec /lib/systemd/systemd-cryptsetup; fi

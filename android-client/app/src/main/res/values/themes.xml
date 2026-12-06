@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- v3 light: stone ground (design/tokens/feather.tokens.json "bg"). -->
+    <style name="Theme.FeatherClient" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#EDECE8</item>
+        <item name="android:statusBarColor">#EDECE8</item>
+        <item name="android:navigationBarColor">#EDECE8</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <!-- Share sheet: a translucent window so the Feather sheet sits over the sharing app. -->
+    <style name="Theme.FeatherClient.Sheet" parent="Theme.FeatherClient">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.Translucent</item>
+    </style>
+</resources>

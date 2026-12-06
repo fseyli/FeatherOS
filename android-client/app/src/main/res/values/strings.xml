@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Feather</string>
+    <string name="share_label">Send with Feather</string>
+    <string name="widget_unknown">—</string>
+    <string name="widget_online">Online</string>
+    <string name="widget_offline">Offline</string>
+    <string name="widget_open_app">Open Feather to sign in</string>
+    <string name="widget_peerdrop">PeerDrop</string>
+    <string name="widget_description">Server status and a PeerDrop shortcut</string>
+    <string name="memory_widget_label">On this day</string>
+    <string name="memory_widget_description">A photo from this day in past years</string>
+</resources>

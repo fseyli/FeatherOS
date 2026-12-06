@@ -1,0 +1,15 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- Feather OS mDNS advertisement for LAN discovery by Feather Windows & Android companions -->
+<service-group>
+  <name replace-wildcards="yes">Feather OS on %h</name>
+  <service>
+    <type>_feather._tcp</type>
+    <port>8080</port>
+    <txt-record>brand=feather</txt-record>
+    <txt-record>version=0.1.0</txt-record>
+    <txt-record>web_port=8080</txt-record>
+    <txt-record>https_port=8443</txt-record>
+    <txt-record>smb=true</txt-record>
+  </service>
+</service-group>
