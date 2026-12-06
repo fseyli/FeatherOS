@@ -4,6 +4,7 @@ set -eu
 case "$1" in prereqs) exit 0;; esac
 . /scripts/functions
 case " $(cat /proc/cmdline) " in *" feather.recovery=1 "*) exit 0;; esac
+# shellcheck disable=SC2154 # rootmnt is exported by initramfs-tools
 state="$rootmnt/feather-state"
 device=/dev/disk/by-partlabel/feather-state
 if [ "$(blkid -s TYPE -o value "$device")" = crypto_LUKS ]; then
