@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/__REPO__/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/__REPO__?label=download&color=111214"></a>
+  <a href="https://github.com/fseyli/FeatherOS/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/fseyli/FeatherOS?label=download&color=111214"></a>
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-111214">
   <img alt="Debian 13" src="https://img.shields.io/badge/runs%20on-Debian%2013-111214">
   <img alt="Apps" src="https://img.shields.io/badge/apps-Web%20%C2%B7%20Windows%20%C2%B7%20Android-111214">
@@ -99,7 +99,7 @@ dedicate to Feather. An old desktop, a mini PC or a NAS box all work.
 ### Option 1: with a monitor and keyboard (new machine)
 
 1. Download `feather-os-<version>-amd64.iso` from the
-   [latest release](https://github.com/__REPO__/releases/latest).
+   [latest release](https://github.com/fseyli/FeatherOS/releases/latest).
 2. Write it to a USB stick with [balenaEtcher](https://etcher.balena.io/) or Rufus.
 3. Boot the server from the stick and choose **Install Feather OS**. Pick the
    disk, a username and a password; everything else is preset.
@@ -112,7 +112,7 @@ dedicate to Feather. An old desktop, a mini PC or a NAS box all work.
 Over SSH, run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/__REPO__/main/os-builder/get-feather.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/fseyli/FeatherOS/main/os-builder/get-feather.sh | sudo bash
 ```
 
 It downloads the latest release, checks its checksum and installs Docker,
@@ -126,8 +126,8 @@ Step-by-step guides, requirements and troubleshooting are in
 
 | | Download | What it does |
 |---|---|---|
-| **Windows 10/11** | `Feather_<version>_x64-setup.exe` from the [latest release](https://github.com/__REPO__/releases/latest) | Tray app, folder backup, Photos, Music and Movies, files on demand, "new PC in one click", PeerDrop |
-| **Android 9+** | `feather-android.apk` from the [latest release](https://github.com/__REPO__/releases/latest) | Photo and video backup, Gallery, Music (with Android Auto), Movies, approve sign-ins, widgets |
+| **Windows 10/11** | `Feather_<version>_x64-setup.exe` from the [latest release](https://github.com/fseyli/FeatherOS/releases/latest) | Tray app, folder backup, Photos, Music and Movies, files on demand, "new PC in one click", PeerDrop |
+| **Android 9+** | `feather-android.apk` from the [latest release](https://github.com/fseyli/FeatherOS/releases/latest) | Photo and video backup, Gallery, Music (with Android Auto), Movies, approve sign-ins, widgets |
 | **Any browser** | `http://<server>:8080` | The full dashboard |
 
 Sign in with your server's address (found automatically on your Wi-Fi) and

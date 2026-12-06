@@ -60,7 +60,7 @@ still works: it reads the running containers, not the app manager.
 
 Copy [`os-builder/migrate/feather-import.sh`](../os-builder/migrate/feather-import.sh)
 to Feather (or download it with
-`curl -fsSLO https://raw.githubusercontent.com/__REPO__/main/os-builder/migrate/feather-import.sh`).
+`curl -fsSLO https://raw.githubusercontent.com/fseyli/FeatherOS/main/os-builder/migrate/feather-import.sh`).
 Try a **dry run** first:
 
 ```bash

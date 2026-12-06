@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # One-command Feather OS install on an existing Debian 13 (Trixie) machine:
 #
-#   curl -fsSL https://raw.githubusercontent.com/__REPO__/main/os-builder/get-feather.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/fseyli/FeatherOS/main/os-builder/get-feather.sh | sudo bash
 #
 # Downloads the latest release, checks its SHA-256, and runs install.sh
 # (Docker, ZFS, Samba, the /DATA layout and the Feather services).
 # Pass a version to pin one:  ... | sudo bash -s -- v0.2.0
 set -Eeuo pipefail
 
-REPO="${FEATHER_REPO:-__REPO__}"
+REPO="${FEATHER_REPO:-fseyli/FeatherOS}"
 VERSION="${1:-latest}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 

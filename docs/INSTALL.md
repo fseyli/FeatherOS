@@ -17,7 +17,7 @@
 ## Option 1: with a monitor and keyboard
 
 1. **Download** `feather-os-<version>-amd64.iso` (and its `.sha256`) from the
-   [latest release](https://github.com/__REPO__/releases/latest).
+   [latest release](https://github.com/fseyli/FeatherOS/releases/latest).
 2. **Write it to a USB stick.** With [balenaEtcher](https://etcher.balena.io/):
    *Flash from file* → the ISO → your stick → *Flash*. On Windows, Rufus works
    too (choose *DD image* mode if it asks).
@@ -42,7 +42,7 @@ or a box that came with Debian, you only need SSH:
 
 ```bash
 ssh you@your-server
-curl -fsSL https://raw.githubusercontent.com/__REPO__/main/os-builder/get-feather.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/fseyli/FeatherOS/main/os-builder/get-feather.sh | sudo bash
 ```
 
 The script:
@@ -63,7 +63,7 @@ To pin a version: `… | sudo bash -s -- v0.2.0`.
 2. **Follow the setup checklist** on the Overview page: firewall, backups,
    two-step sign-in.
 3. **Install the apps** on your devices: Windows and Android installers are on
-   the [release page](https://github.com/__REPO__/releases/latest). They find
+   the [release page](https://github.com/fseyli/FeatherOS/releases/latest). They find
    the server on your Wi-Fi by themselves.
 4. **Back up your phone**: Android app → Photos → Backup → *Back up now*,
    then turn on *Back up new photos automatically*.
