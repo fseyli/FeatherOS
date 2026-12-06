@@ -59,8 +59,12 @@ fn device_id_for(name: &str) -> String {
 // Lost phone
 // ---------------------------------------------------------------------------
 
-async fn owned_device(state: &AppState, user: &AuthUser, id: i64) -> ApiResult<(i64, String, String, Option<i64>, Option<String>, Option<i64>, Option<i64>)> {
-    let row: Option<(i64, i64, String, String, Option<i64>, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+/// token id, name, platform, last seen, last IP, lost at, wiped at
+type DeviceInfo = (i64, String, String, Option<i64>, Option<String>, Option<i64>, Option<i64>);
+type DeviceRow = (i64, i64, String, String, Option<i64>, Option<String>, Option<i64>, Option<i64>);
+
+async fn owned_device(state: &AppState, user: &AuthUser, id: i64) -> ApiResult<DeviceInfo> {
+    let row: Option<DeviceRow> = sqlx::query_as(
         "SELECT d.user_id, d.api_token_id, d.device_name, d.platform, COALESCE(t.last_used_at, d.last_seen_at), d.last_ip, d.lost_at, d.wiped_at
          FROM companion_devices d JOIN api_tokens t ON t.id = d.api_token_id WHERE d.id = ?",
     )

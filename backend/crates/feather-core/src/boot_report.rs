@@ -221,6 +221,38 @@ pub fn analyse(tail: &[String], kernel_warnings: &[String], pstore: &[String]) -
     BootReport { cause, unexpected, title, detail, last_log_at, evidence, memory_kills, crash_excerpt }
 }
 
+/// Reads the previous boot's journal and pstore on the host (root only).
+pub async fn probe_host() -> BootReport {
+    async fn journal(args: &[&str]) -> Vec<String> {
+        match tokio::process::Command::new("journalctl").args(args).output().await {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect(),
+            _ => Vec::new(),
+        }
+    }
+    let tail = journal(&["-b", "-1", "-n", "400", "-o", "short-unix", "--no-pager", "-q"]).await;
+    let warnings = journal(&[
+        "-b",
+        "-1",
+        "-k",
+        "-o",
+        "short-unix",
+        "--no-pager",
+        "-q",
+        "--grep",
+        "Out of memory|oom-kill|critical temperature|watchdog|Kernel panic|hard lockup",
+    ])
+    .await;
+    let mut pstore = Vec::new();
+    if let Ok(mut dir) = tokio::fs::read_dir("/sys/fs/pstore").await {
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            if let Ok(text) = tokio::fs::read_to_string(entry.path()).await {
+                pstore.push(text);
+            }
+        }
+    }
+    analyse(&tail, &warnings, &pstore)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,36 +311,4 @@ mod tests {
     fn no_history() {
         assert_eq!(analyse(&[], &[], &[]).cause, RestartCause::NoHistory);
     }
-}
-
-/// Reads the previous boot's journal and pstore on the host (root only).
-pub async fn probe_host() -> BootReport {
-    async fn journal(args: &[&str]) -> Vec<String> {
-        match tokio::process::Command::new("journalctl").args(args).output().await {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect(),
-            _ => Vec::new(),
-        }
-    }
-    let tail = journal(&["-b", "-1", "-n", "400", "-o", "short-unix", "--no-pager", "-q"]).await;
-    let warnings = journal(&[
-        "-b",
-        "-1",
-        "-k",
-        "-o",
-        "short-unix",
-        "--no-pager",
-        "-q",
-        "--grep",
-        "Out of memory|oom-kill|critical temperature|watchdog|Kernel panic|hard lockup",
-    ])
-    .await;
-    let mut pstore = Vec::new();
-    if let Ok(mut dir) = tokio::fs::read_dir("/sys/fs/pstore").await {
-        while let Ok(Some(entry)) = dir.next_entry().await {
-            if let Ok(text) = tokio::fs::read_to_string(entry.path()).await {
-                pstore.push(text);
-            }
-        }
-    }
-    analyse(&tail, &warnings, &pstore)
 }

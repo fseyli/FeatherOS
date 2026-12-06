@@ -537,7 +537,7 @@ fn mount_source(path: &Path) -> Option<String> {
         .lines()
         .filter_map(|l| {
             let mut it = l.split_whitespace();
-            Some((it.next()?.to_string(), it.next()?.replace("\040", " ")))
+            Some((it.next()?.to_string(), it.next()?.replace("\\040", " ")))
         })
         .filter(|(_, at)| path.starts_with(at))
         .max_by_key(|(_, at)| at.len())
@@ -822,7 +822,8 @@ pub async fn internet(_user: AuthUser, State(state): State<AppState>) -> ApiResu
     let good = checks.iter().filter(|c| c.1).count();
     let lat: Vec<i64> = checks.iter().filter_map(|c| c.2).collect();
     let outs = outages(&checks.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>());
-    let tests: Vec<(i64, Option<f64>, Option<f64>, Option<String>)> =
+    type SpeedRow = (i64, Option<f64>, Option<f64>, Option<String>);
+    let tests: Vec<SpeedRow> =
         sqlx::query_as("SELECT ts, down_mbps, up_mbps, error FROM speed_tests ORDER BY ts DESC LIMIT 14").fetch_all(&state.db).await?;
     let latest = checks.last().map(|c| json!({ "ts": c.0, "ok": c.1, "latencyMs": c.2 }));
     Ok(Json(json!({

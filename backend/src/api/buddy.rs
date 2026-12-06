@@ -117,11 +117,11 @@ pub async fn remove(user: AuthUser, State(state): State<AppState>, headers: Head
 // ---------------------------------------------------------------------------
 
 /// Checks HTTP basic auth "buddy:<secret>" for buddy `id`; returns its quota.
-async fn authorize(state: &AppState, id: i64, headers: &HeaderMap) -> Result<i64, Response> {
+async fn authorize(state: &AppState, id: i64, headers: &HeaderMap) -> Result<i64, Box<Response>> {
     let deny = || {
         let mut r = StatusCode::UNAUTHORIZED.into_response();
         r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"feather-buddy\""));
-        r
+        Box::new(r)
     };
     let Some(b64) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Basic ")) else { return Err(deny()) };
     use base64::Engine;
@@ -166,7 +166,7 @@ pub async fn rest_root(State(state): State<AppState>, Path(id): Path<i64>, Query
 async fn handle(state: AppState, id: i64, rest: String, q: CreateQuery, req: Request) -> Response {
     let quota = match authorize(&state, id, req.headers()).await {
         Ok(q) => q,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let root = repo_dir(&state, id);
     let parts: Vec<&str> = rest.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();

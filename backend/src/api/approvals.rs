@@ -175,7 +175,8 @@ fn choices(code: i64, id: i64) -> Vec<i64> {
 
 /// `GET /api/v1/approvals` — what is waiting for this phone's owner.
 pub async fn pending(user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let rows: Vec<(i64, String, String, Option<String>, Option<String>, i64, i64, i64)> = sqlx::query_as(
+    type Row = (i64, String, String, Option<String>, Option<String>, i64, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, kind, summary, ip, agent, code, created_at, expires_at FROM approval_requests
          WHERE user_id = ? AND status = 'pending' AND expires_at >= ? ORDER BY id DESC LIMIT 5",
     )

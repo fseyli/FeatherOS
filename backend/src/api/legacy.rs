@@ -124,7 +124,8 @@ async fn tick(state: &AppState) -> ApiResult<()> {
 
 /// `GET /api/legacy` — your plan and trusted people.
 pub async fn get_plan(user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let plan: Option<(i64, String, String, Option<i64>, Option<i64>)> =
+    type PlanRow = (i64, String, String, Option<i64>, Option<i64>);
+    let plan: Option<PlanRow> =
         sqlx::query_as("SELECT days, folders, state, warned_at, released_at FROM legacy_plans WHERE user_id = ?")
             .bind(user.id)
             .fetch_optional(&state.db)

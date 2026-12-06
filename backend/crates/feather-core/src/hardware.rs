@@ -247,11 +247,7 @@ fn detect_cpu_virt() -> (Option<String>, bool) {
 fn detect_ecc() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
-        let edac = Path::new("/sys/devices/system/edac/mc/mc0");
-        if edac.exists() {
-            return Some(true);
-        }
-        Some(false)
+        Some(Path::new("/sys/devices/system/edac/mc/mc0").exists())
     }
     #[cfg(not(target_os = "linux"))]
     {
