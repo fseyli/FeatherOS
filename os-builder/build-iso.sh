@@ -116,7 +116,7 @@ EOF
 # The installer itself needs these to install the live system to disk.
 cat > config/package-lists/installer.list.binary <<'EOF'
 grub-efi-amd64
-grub-pc
+grub-pc-bin
 EOF
 
 # --- Third-party repositories (Docker, Tailscale) ----------------------------
