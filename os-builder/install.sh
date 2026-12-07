@@ -211,7 +211,7 @@ install_daemon() {
   install -m 0644 "$SCRIPT_DIR/featheros.service" /etc/systemd/system/featheros.service
   install -m 0644 "$SCRIPT_DIR/feather-agent.service" /etc/systemd/system/feather-agent.service
   # Keep Tailscale Funnel (:8443) from taking Feather's port during restarts.
-  install -D -m 0755 "$SCRIPT_DIR/funnel-guard.sh" /usr/local/lib/feather/funnel-guard.sh
+  [[ "$SCRIPT_DIR/funnel-guard.sh" -ef /usr/local/lib/feather/funnel-guard.sh ]] || install -D -m 0755 "$SCRIPT_DIR/funnel-guard.sh" /usr/local/lib/feather/funnel-guard.sh
   install -d /etc/systemd/system/featheros.service.d
   printf '[Service]
 ExecStartPre=+-/usr/local/lib/feather/funnel-guard.sh pre

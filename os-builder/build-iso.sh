@@ -85,6 +85,7 @@ util-linux
 iproute2
 parted
 avahi-daemon
+acl
 systemd-resolved
 firmware-linux-free
 firmware-realtek
@@ -145,6 +146,9 @@ install -D -m 0644 "$SCRIPT_DIR/feather-agent.service" "$INC/usr/local/lib/feath
 install -D -m 0755 "$SCRIPT_DIR/install.sh" "$INC/usr/local/lib/feather/install.sh"
 install -D -m 0644 "$SCRIPT_DIR/featheros.service" "$INC/usr/local/lib/feather/featheros.service"
 install -D -m 0644 "$SCRIPT_DIR/config.example.toml" "$INC/usr/local/lib/feather/config.example.toml"
+install -D -m 0755 "$SCRIPT_DIR/funnel-guard.sh" "$INC/usr/local/lib/feather/funnel-guard.sh"
+install -D -m 0755 "$SCRIPT_DIR/media-extras.sh" "$INC/usr/local/lib/feather/media-extras.sh"
+install -D -m 0644 "$SCRIPT_DIR/avahi-feather.service" "$INC/usr/local/lib/feather/avahi-feather.service"
 install -D -m 0644 /dev/stdin "$INC/etc/hostname" <<< "feather"
 
 install -D -m 0755 "$SCRIPT_DIR/live/9000-feather.hook.chroot" config/hooks/normal/9000-feather.hook.chroot
