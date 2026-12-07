@@ -203,7 +203,14 @@ def verify(image, bundle, work):
             finally:
                 server.shutdown()
                 thread.join()
-        guest.run("/usr/bin/rauc", "install", "/DATA/update.raucb", timeout=900)
+        try:
+            guest.run("/usr/bin/rauc", "install", "/DATA/update.raucb", timeout=900)
+        except RuntimeError:
+            print("Update install diagnostics:", flush=True)
+            print(guest.run("/bin/sh", "-c",
+                            "journalctl -b --no-pager -n 80 -u rauc 2>&1; rauc status 2>&1; "
+                            "ls -la /efi/boot /efi/boot/* 2>&1; df -h /efi /DATA 2>&1; true", timeout=60), flush=True)
+            raise
         guest.start("/usr/bin/systemctl", "poweroff")
         guest.process.wait(timeout=120)
     with boot(work) as guest:
