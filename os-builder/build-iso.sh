@@ -42,6 +42,7 @@ command -v lb >/dev/null || die "live-build is not installed (apt-get install li
 command -v curl >/dev/null || die "curl is not installed"
 [[ -n "$BINARY" ]] || BINARY="$SCRIPT_DIR/../backend/target/release/feather-daemon"
 [[ -x "$BINARY" ]] || die "feather-daemon binary not found at $BINARY (cargo build --release --workspace in backend/)"
+BINARY="$(realpath "$BINARY")"
 file "$BINARY" 2>/dev/null | grep -q 'x86-64' || log "note: make sure $BINARY is built for x86-64 Linux"
 
 log "preparing $WORK_DIR"
