@@ -33,7 +33,8 @@ WORK="$(mktemp -d /tmp/feather-rauc-XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
 mkdir -p "$WORK/bundle" "$OUT_DIR"
-cp "$ROOTFS" "$WORK/bundle/rootfs.erofs"
+# RAUC picks the write method from the extension; .img is copied raw (the slot is EROFS).
+cp "$ROOTFS" "$WORK/bundle/rootfs.img"
 
 install -m755 "$(dirname "$0")/slot-hook" "$WORK/bundle/slot-hook"
 cat > "$WORK/bundle/manifest.raucm" <<EOF
@@ -49,7 +50,7 @@ format=verity
 filename=slot-hook
 
 [image.rootfs]
-filename=rootfs.erofs
+filename=rootfs.img
 hooks=post-install
 EOF
 
