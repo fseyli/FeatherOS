@@ -61,6 +61,7 @@ lb config \
   --debian-installer-gui false \
   --debian-installer-distribution trixie \
   --linux-packages "linux-image linux-headers" \
+  --debootstrap-options "--include=ca-certificates" \
   --iso-application "Feather OS" \
   --iso-publisher "Feather OS" \
   --iso-volume "FEATHER_OS_${VERSION//./_}" \
