@@ -3,15 +3,19 @@ Description=Feather Rescue boot health check (commits A/B slot only when healthy
 After=feather-agent.service featheros.service network-online.target
 Wants=feather-agent.service featheros.service
 ConditionKernelCommandLine=rauc.slot
+# A slow first boot must not leave the slot unconfirmed: keep retrying.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 # Runs feather rescue check --mark-good. If critical services are healthy,
 # commits `rauc status mark-good`. On failure, leaves boot counter decremented
 # so GRUB automatically falls back to the known-good A/B slot after retries.
-ExecStartPre=/usr/bin/curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 2 --max-time 3 http://127.0.0.1:8080/api/v1/health
+ExecStartPre=/usr/bin/curl --fail --silent --show-error --retry 100 --retry-all-errors --retry-delay 3 --max-time 5 http://127.0.0.1:8080/api/v1/health
 ExecStart=/usr/local/bin/feather rescue check --mark-good
-TimeoutStartSec=90s
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=15min
 StandardOutput=journal
 StandardError=journal
 

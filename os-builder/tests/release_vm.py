@@ -133,9 +133,18 @@ def login(guest, password, slot):
     guest.api(8080, "v1/auth/login", {"username": "owner", "password": password})
     assert guest.api(8080, "v1/auth/me")["username"] == "owner"
     assert f"rauc.slot={slot}" in guest.run("/usr/bin/cat", "/proc/cmdline").split()
-    until(lambda: guest.run("/usr/bin/systemctl", "show", "-p", "Result", "--value",
-                            "feather-rescue-healthcheck") == "success" and
-          f"{slot}_TRY=0" in guest.run("/usr/bin/grub-editenv", "/efi/EFI/feather/grubenv", "list"))
+    try:
+        until(lambda: guest.run("/usr/bin/systemctl", "show", "-p", "Result", "--value",
+                                "feather-rescue-healthcheck") == "success" and
+              f"{slot}_TRY=0" in guest.run("/usr/bin/grub-editenv", "/efi/EFI/feather/grubenv", "list"))
+    except TimeoutError:
+        print("Slot health diagnostics:", flush=True)
+        print(guest.run("/bin/sh", "-c",
+                        "systemctl status --no-pager feather-rescue-healthcheck 2>&1; "
+                        "journalctl -b --no-pager -n 60 -u feather-rescue-healthcheck -u feather-agent 2>&1; "
+                        "rauc status 2>&1; grub-editenv /efi/EFI/feather/grubenv list 2>&1; "
+                        "findmnt /efi 2>&1; true", timeout=60), flush=True)
+        raise
 
 
 def check_backup(guest, password, digest):

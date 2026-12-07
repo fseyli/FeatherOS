@@ -261,7 +261,16 @@ pub async fn run_rescue_health_check(mark_good_if_healthy: bool) -> RescueHealth
     let healthy = checks.iter().all(|c| c.ok);
     let mut marked_good = false;
     if healthy && mark_good_if_healthy && cfg!(target_os = "linux") {
-        marked_good = rauc_mark("good", "booted").await.is_ok();
+        match rauc_mark("good", "booted").await {
+            Ok(()) => marked_good = true,
+            // Keep the reason: a slot that never gets marked good falls back on the next boot.
+            Err(e) => checks.push(RescueCheckItem {
+                id: "mark_good".into(),
+                label: "Booted slot marked good".into(),
+                ok: false,
+                detail: e.message,
+            }),
+        }
     }
 
     RescueHealthReport { healthy, marked_good, checks }
