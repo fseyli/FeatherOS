@@ -2,7 +2,7 @@
 # Signed with the RAUC bundle. The boot chooser is activated by RAUC only
 # after this hook has installed the kernel matching the inactive filesystem.
 set -eu
-[ "$1" = slot-post-install ] || exit 0
+[ "${1:-}" = slot-post-install ] || exit 0
 case "$RAUC_SLOT_BOOTNAME" in A|B) ;; *) echo "Unexpected boot slot" >&2; exit 1;; esac
 mountpoint -q /efi
 src=$(mktemp -d)
