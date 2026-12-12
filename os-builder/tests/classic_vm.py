@@ -48,6 +48,7 @@ d-i grub-installer/bootdev string /dev/vda
 d-i debian-installer/exit/poweroff boolean true
 """)
     extra = run("cpio", "-o", "-H", "newc", cwd=work, input=b"preseed.cfg\n", stdout=subprocess.PIPE)
+    (work / "initrd").chmod(0o600)
     with (work / "initrd").open("ab") as stream:
         stream.write(gzip.compress(extra.stdout))
     run("qemu-img", "create", "-f", "qcow2", work / "system.qcow2", "32G")
@@ -56,7 +57,22 @@ d-i debian-installer/exit/poweroff boolean true
         "-append", "auto=true priority=critical locale=en_US.UTF-8 keyboard-configuration/xkb-keymap=us "
                    "interface=auto console=ttyS0,115200n8 DEBIAN_FRONTEND=text"])
     try:
-        if installer.process.wait(timeout=1200):
+        # Report stalls promptly instead of waiting for the full job timeout.
+        last = -1
+        for _ in range(20):
+            try:
+                installer.process.wait(timeout=60)
+                break
+            except subprocess.TimeoutExpired:
+                serial = work / "serial.log"
+                size = serial.stat().st_size
+                print(f"Installer serial log: {size} bytes", flush=True)
+                if size == last:
+                    print(serial.read_bytes()[-500:].decode(errors="replace"), flush=True)
+                last = size
+        if installer.process.poll() is None:
+            raise TimeoutError("Unattended installer timed out")
+        if installer.process.returncode:
             raise RuntimeError("Installer exited abnormally")
     finally:
         installer.close()

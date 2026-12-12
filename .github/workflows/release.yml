@@ -13,12 +13,17 @@ on:
         description: "Optional release notes"
         type: string
         default: ""
+      recheck_linux_run:
+        description: "Optional run ID to repeat only the two Linux VM checks using sealed artifacts"
+        type: string
+        default: ""
       verify_only:
         description: "Rehearse with temporary keys, without publishing"
         type: boolean
         default: true
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -27,6 +32,7 @@ env:
 
 jobs:
   candidate:
+    if: "!inputs.recheck_linux_run"
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -89,6 +95,10 @@ jobs:
 
   verify-linux:
     needs: candidate
+    if: >-
+      always() && !cancelled() &&
+      (needs.candidate.result == 'success' ||
+       (inputs.recheck_linux_run && inputs.verify_only && needs.candidate.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     strategy:
@@ -100,6 +110,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: linux
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.recheck_linux_run || github.run_id }}
           path: dist-release
       - name: Install on a fresh virtual disk, reboot and restore
         env:
@@ -121,6 +133,7 @@ jobs:
           python3 os-builder/release.py verify "$TAG"
 
   windows:
+    if: "!inputs.recheck_linux_run"
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -157,6 +170,7 @@ jobs:
           retention-days: 2
 
   android:
+    if: "!inputs.recheck_linux_run"
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -196,6 +210,7 @@ jobs:
 
   publish:
     needs: [candidate, verify-linux, windows, android]
+    if: success() && !inputs.recheck_linux_run
     runs-on: ubuntu-24.04
     permissions:
       contents: write
