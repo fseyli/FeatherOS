@@ -80,11 +80,19 @@ sudo bash feather-import.sh --bundle /DATA/feather-migration --from-ssh root@old
 ```
 
 The import:
-1. checks the bundle against its checksums;
+1. checks bundle checksums, required tools, source directories, available space and destination collisions before copying app data;
 2. copies each app data folder (with `rsync`, keeping permissions and times);
-3. loads local images and restores volumes (existing, non-empty volumes are left alone);
+3. checks local image tags and verifies restored Docker volumes against the original archives. Conflicting non-empty volumes stop the import;
 4. prepares the apps and shares for Migration Center;
 5. keeps the database dumps in `/DATA/Backups/migration-dumps`.
+
+The importer stages mapping files on the new server under
+`/DATA/.feather-import/<bundle-id>/.feather-mapped`. It does not write to
+the source bundle. If a transfer stops, repeat the same command with the
+same bundle. Completed files are compared by checksum and retained. If a
+destination already contains a different file, choose an unused destination
+with `--map` before retrying. Keep source data stable while verifying it.
+Changes on an active source can cause the final comparison to fail.
 
 ### Where data ends up
 

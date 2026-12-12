@@ -20,9 +20,13 @@ os-builder/   mkosi/ (A/B EROFS image & installer ISO), tests/qemu-test.sh, inst
 
 ## Installation and recovery verification
 
-The milestone table below records implementation history. Release qualification uses the
-installer and recovery workflow in `.github/workflows/release-verification.yml`.
-It builds test-signed media on a Debian 13 toolchain and uses a new QEMU disk for each run.
+For release gates, signing inputs, test commands and the installation matrix, see
+[Release qualification](RELEASE.md). The public ISO and Debian provisioning
+archive have their own installation tests in `.github/workflows/release.yml`.
+
+The separate A/B installer and recovery workflow in
+`.github/workflows/release-verification.yml` builds test-signed mkosi media
+on a Debian 13 toolchain and uses a new QEMU disk for each run.
 The checks cover rejection of invalid media before disk writes, first login after removing
 the installer, a second login, a signed slot update, interruption of an inactive-slot write,
 boot fallback, and the checksum of a file in `/DATA`. The suite also checks scheduled
@@ -218,7 +222,7 @@ sudo apt-get install live-build curl
 sudo os-builder/build-iso.sh --binary backend/target/release/feather-daemon
 ```
 
-This writes `os-builder/dist/feather-os-0.1.0-amd64.iso`. Flash it to a USB
+This writes `os-builder/dist/feather-os-0.2.0-amd64.iso`. Flash it to a USB
 stick (balenaEtcher, Rufus or `dd`), boot the PC from it and choose
 **Install**. The installer asks for the disk, your user name and password and
 the time zone; everything else is preconfigured. After the reboot the screen

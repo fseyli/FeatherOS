@@ -997,7 +997,7 @@ pub fn run() {
 
     let http = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
-        .user_agent("FeatherWindowsClient/0.1.0")
+        .user_agent(concat!("FeatherWindowsClient/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("build reqwest client");
 

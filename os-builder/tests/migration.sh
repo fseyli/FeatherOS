@@ -7,6 +7,25 @@ work=$(mktemp -d)
 old="$work/old"
 bundle="$old/DATA/bundle"
 mkdir -p "$bundle"/{compose/photos,volumes,shares,standalone,databases} "$old/volume1/docker/photos" "$old/volume1/data"
+# A local Docker fixture exercises real volume archives without access to a host daemon.
+export VOLUMES="$work/volumes"
+mkdir "$VOLUMES" "$work/mock" "$work/volume"
+echo "volume payload" > "$work/volume/content"
+tar -C "$work/volume" -czf "$bundle/volumes/photos.tar.gz" .
+cat > "$work/mock/docker" <<'DOCKER'
+#!/usr/bin/env bash
+set -eu
+case "$1 $2" in
+  "info --format") echo "$VOLUMES" ;;
+  "volume ls") ls "$VOLUMES" ;;
+  "volume create") mkdir "$VOLUMES/$3" ;;
+  "volume inspect") echo "$VOLUMES/$5" ;;
+  *) exit 1 ;;
+esac
+DOCKER
+chmod +x "$work/mock/docker"
+export PATH="$work/mock:$PATH"
+printf 'dump' | gzip > "$bundle/databases/photos.sql.gz"
 echo synology > "$bundle/platform.txt"
 printf '/volume1/docker/photos\n/volume1/data\n' > "$bundle/data-dirs.txt"
 echo '  - /volume1/docker/photos:/photos' > "$bundle/compose/photos/docker-compose.yml"
@@ -38,10 +57,17 @@ if PATH="$work/bin:$PATH" "${import[@]}"; then exit 1; fi
 file="/DATA/AppData/photos/family album"
 [[ -f $file && ! -f /DATA/data/next ]]
 inode=$(stat -c%i "$file")
+# Simulate an interrupted transfer into the previously empty Docker volume.
+mkdir "$VOLUMES/photos"
+mkdir -p "/DATA/.feather-import/$(sha256sum "$bundle/SHA256SUMS" | cut -c1-24)"
+touch "/DATA/.feather-import/$(sha256sum "$bundle/SHA256SUMS" | cut -c1-24)/pending-photos"
+cp -a "$work/volume/content" "$VOLUMES/photos/content"
 "${import[@]}"
 "${import[@]}"
 [[ $inode == "$(stat -c%i "$file")" && $(stat -c%u:%g "$file") == 1234:1235 ]]
 cmp "$file" "$old/volume1/docker/photos/family album"
+cmp "$work/volume/content" "$VOLUMES/photos/content"
+cmp "$bundle/databases/photos.sql.gz" /DATA/Backups/migration-dumps/photos.sql.gz
 cmp /DATA/data/next "$old/volume1/data/next"
 mapped=(/DATA/.feather-import/*/.feather-mapped)
 grep -F '/DATA/AppData/photos:/photos' "${mapped[0]}/compose/photos/docker-compose.yml"

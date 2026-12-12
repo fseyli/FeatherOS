@@ -24,13 +24,14 @@ import argparse
 from collections import defaultdict
 import grp
 import hashlib
-import tempfile
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--bundle", type=Path, required=True)
@@ -76,7 +77,8 @@ def safe_target(path):
 print("1/6 Checking the bundle is complete", flush=True)
 gid = grp.getgrnam("feather").gr_gid
 require(data.is_dir(), "Missing /DATA")
-require(shutil.which("rsync"), "rsync is required")
+for tool in ("rsync", "sha256sum", "tar", "cmp"):
+    require(shutil.which(tool), f"{tool} is required")
 if args.from_disk:
     disk = args.from_disk.resolve(strict=True)
     require(disk.is_dir(), "Source must be a directory")
@@ -153,7 +155,8 @@ for part in ("compose", "standalone", "shares"):
             content = remap(f.read_bytes().decode(errors="surrogateescape")).encode(errors="surrogateescape")
             require(not target.exists() or target.read_bytes() == content, f"Mapping collision: {target}")
             metadata[target] = content
-            room(target, len(content))
+            if not target.exists():
+                room(target, len(content))
 dump_files = list((bundle / "databases").glob("*.sql.gz"))
 for f in dump_files:
     target = safe_target(dumps / f.name)
@@ -163,6 +166,7 @@ for f in dump_files:
         room(target, f.stat().st_size)
 images = bundle / "images/local-images.tar.gz"
 volumes = sorted((bundle / "volumes").glob("*.tar.gz"))
+complete = set()
 if volumes or images.exists():
     require(shutil.which("docker"), "Docker is required")
     docker_root = Path(output("docker", "info", "--format", "{{.DockerRootDir}}"))
@@ -170,6 +174,14 @@ if volumes or images.exists():
     if images.exists():
         with tarfile.open(images) as tar:
             room(docker_root, sum(f.size for f in tar))
+            manifest = json.load(tar.extractfile("manifest.json"))
+            tags = set(output("docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}").splitlines())
+            for item in manifest:
+                for tag in item.get("RepoTags") or []:
+                    if tag in tags:
+                        image_id = output("docker", "image", "inspect", "-f", "{{.Id}}", tag)
+                        sha = hashlib.sha256(tar.extractfile(item["Config"]).read()).hexdigest()
+                        require(image_id == "sha256:" + sha, f"Existing image differs: {tag}")
 for archive in volumes:
     name = archive.name[:-7]
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name), f"Invalid volume {name}")
@@ -177,10 +189,12 @@ for archive in volumes:
         size = sum(f.size for f in tar)
     if name in existing:
         mount = Path(output("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", name))
-        if any(mount.iterdir()):
+        if any(mount.iterdir()) and not safe_target(stage / ("pending-" + name)).exists():
             subprocess.run(["tar", "-C", mount, "--compare", "-zf", archive], check=True)
+            complete.add(name)
             continue
     room(docker_root, size)
+    room(stage, size)
 if args.dry_run:
     print("Dry run complete. No files copied.")
     raise SystemExit(0)
@@ -197,18 +211,37 @@ if images.exists():
 print("4/6 Restoring and verifying Docker volumes", flush=True)
 for archive in volumes:
     name = archive.name[:-7]
+    if name in complete:
+        continue
     if name not in existing:
         subprocess.run(["docker", "volume", "create", name], check=True)
     mount = Path(output("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", name))
-    if not any(mount.iterdir()):
-        subprocess.run(["tar", "-C", mount, "--keep-old-files", "-xzf", archive], check=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    marker = safe_target(stage / ("pending-" + name))
+    if not marker.exists():
+        require(not any(mount.iterdir()), f"Volume changed after preflight: {name}")
+        marker.touch(exist_ok=False)
+    # Extract away from the live volume. A restart can safely repeat the merge.
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
+        unpack = Path(tmp) / "volume"
+        unpack.mkdir()
+        subprocess.run(["tar", "-C", unpack, "-xzf", archive], check=True)
+        subprocess.run(["rsync", "-aHAX", "--numeric-ids", "--ignore-existing",
+                        str(unpack) + "/", str(mount) + "/"], check=True)
     subprocess.run(["tar", "-C", mount, "--compare", "-zf", archive], check=True)
+    marker.unlink()
 
 print("5/6 Preparing the apps for Migration Center", flush=True)
 
 
 
 def publish(dest, content):
+    if dest.exists():
+        if isinstance(content, bytes):
+            require(dest.read_bytes() == content, f"Existing file changed: {dest}")
+        else:
+            subprocess.run(["cmp", "-s", content, dest], check=True)
+        return
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=dest.parent) as tmp:
         if isinstance(content, bytes):

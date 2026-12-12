@@ -322,6 +322,36 @@ impl BackupWatcherManager {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires a disposable daemon and FEATHER_TEST_BASE/TOKEN"]
+    async fn backup_round_trip() {
+        let base = std::env::var("FEATHER_TEST_BASE").unwrap();
+        let token = std::env::var("FEATHER_TEST_TOKEN").unwrap();
+        let root = std::env::temp_dir().join(format!("feather-round-trip-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let folder: WatchFolder = serde_json::from_value(serde_json::json!({
+            "id":"test","localPath":root,"targetFolder":"docs","enabled":true,
+            "lastSyncAt":null,"filesSynced":0
+        })).unwrap();
+        let client = reqwest::Client::new();
+        let sync = || sync_folder_once(&client, &base, &token, "pc-test", &folder);
+        std::fs::write(root.join("file.txt"), b"hello").unwrap();
+        std::fs::write(root.join("empty"), b"").unwrap();
+        let first = sync().await;
+        assert!(first.error.is_none(), "{first:?}");
+        assert_eq!(first.uploaded, 2);
+        let second = sync().await;
+        assert_eq!(second.skipped, 2);
+        assert_eq!(second.uploaded, 0);
+        std::fs::write(root.join("file.txt"), b"world").unwrap();
+        let third = sync().await;
+        assert_eq!(third.uploaded, 1);
+        assert_eq!(third.skipped, 1);
+        let last = sync_folder_once(&client, &base, "invalid", "pc-test", &folder).await;
+        assert!(last.error.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn attempted_is_not_completed() {
         let mut folder: WatchFolder = serde_json::from_value(serde_json::json!({
