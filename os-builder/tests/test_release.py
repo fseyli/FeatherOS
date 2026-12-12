@@ -29,6 +29,12 @@ class ReleaseTests(unittest.TestCase):
                 with self.subTest(script=script, package=package):
                     self.assertIn(package, packages)
 
+            required = ("docker.io", "docker-cli", "docker-compose") if script.startswith("mkosi") else (
+                "docker-ce", "docker-ce-cli", "docker-compose-plugin")
+            for package in required:
+                with self.subTest(script=script, package=package):
+                    self.assertIn(package, packages)
+
     def test_versions(self):
         versions = ["v0.1.99", "v0.2.0-beta.1", "v0.2.0-beta.2", "v0.2.0", "v0.2.1"]
         codes = [release.version(v)[1] for v in versions]

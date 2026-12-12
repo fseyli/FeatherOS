@@ -104,7 +104,6 @@ def verify(work, folder, tag, cloud):
     with boot(work, bios=True) as guest:
         health = until(lambda: guest.api(8080, "v1/health"))
         assert health["version"] == version, health
-        until(lambda: guest.run("/usr/bin/systemctl", "is-active", "docker") == "active")
         check_tools(guest)
         guest.api(8080, "v1/auth/setup", {"username": "owner", "password": password})
         guest.run("/bin/sh", "-ec", "printf feather-release-test > /DATA/persistence-test; sync")

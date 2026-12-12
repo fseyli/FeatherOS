@@ -176,6 +176,7 @@ def check_backup(guest, password, digest, slot="A"):
 
 
 def check_tools(guest):
+    until(lambda: guest.run("/usr/bin/systemctl", "is-active", "docker") == "active")
     guest.run("/bin/sh", "-ec", """
         restic version
         rsync --version
