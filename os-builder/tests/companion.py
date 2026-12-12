@@ -133,7 +133,7 @@ def test(tmp):
         try:
             subprocess.run(["cargo", "test", "--locked", "--offline", "--lib", "--",
                             "--include-ignored", "--test-threads=1"],
-                cwd=ROOT / "windows-client/src-tauri", check=True,
+                cwd=os.environ.get("FEATHER_CLIENT_TEST_DIR", ROOT / "windows-client/src-tauri"), check=True,
                 env=dict(os.environ, FEATHER_TEST_BASE=base, FEATHER_TEST_TOKEN=token,
                          FEATHER_TEST_FILE="/fixture.txt", FEATHER_TEST_LARGE=str(source),
                          TEMP=str(tmp), TMP=str(tmp)))

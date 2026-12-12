@@ -190,3 +190,20 @@ async fn serve(stream: UnixStream, ctx: Arc<Context>, peers: &Peers) -> anyhow::
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Peers;
+
+    #[test]
+    fn only_root_and_configured_service_peers_are_allowed() {
+        let peers = Peers { uid: Some(421), gid: Some(422) };
+        assert!(peers.allowed(0, 100));
+        assert!(peers.allowed(421, 100));
+        assert!(peers.allowed(501, 422));
+        assert!(!peers.allowed(501, 100));
+        let missing = Peers { uid: None, gid: None };
+        assert!(!missing.allowed(501, 0));
+        assert!(missing.allowed(0, 0));
+    }
+}

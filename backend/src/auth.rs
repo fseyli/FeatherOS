@@ -122,14 +122,17 @@ impl Keys {
     }
 
     /// Short-lived, read-only link token for media players that cannot send
-    /// headers (`<img>`, `<video>`, native players): `fmt_<user>.<version>.<expiry>.<mac>`.
-    pub fn media_token(&self, user: i64, version: i64, expires: i64) -> String {
-        let payload = format!("{user}.{version}.{expires}");
+    /// headers. Bind each link to the session or device that requested it.
+    pub fn media_token(&self, user: &AuthUser, version: i64, expires: i64) -> String {
+        let issuer = match user.token_id {
+            Some(id) => format!("t{id}"),
+            None => format!("s{}", user.session_id.as_deref().unwrap_or_default()),
+        };
+        let payload = format!("{}.{version}.{expires}.{issuer}",user.id);
         format!("fmt_{payload}.{}", self.media_mac(&payload))
     }
 
-    /// Returns (user, session version) for a valid, unexpired media token.
-    pub fn check_media_token(&self, token: &str, now: i64) -> Option<(i64, i64)> {
+    pub fn check_media_token<'a>(&self, token: &'a str, now: i64) -> Option<(i64, i64, &'a str)> {
         let rest = token.strip_prefix("fmt_")?;
         let (payload, mac) = rest.rsplit_once('.')?;
         let expected = self.media_mac(payload);
@@ -140,7 +143,8 @@ impl Keys {
         let user: i64 = parts.next()?.parse().ok()?;
         let version: i64 = parts.next()?.parse().ok()?;
         let expires: i64 = parts.next()?.parse().ok()?;
-        (expires > now).then_some((user, version))
+        let issuer = parts.next()?;
+        (expires > now && parts.next().is_none()).then_some((user, version, issuer))
     }
 
     /// Encrypt a secret value at rest using AES-256-GCM (derived from `jwt.secret`).
@@ -351,7 +355,17 @@ async fn media_link_user(parts: &Parts, state: &AppState) -> Result<AuthUser, Ap
         return Err(AppError::Unauthorized);
     }
     let token = uri.query().unwrap_or_default().split('&').find_map(|kv| kv.strip_prefix("mt=")).ok_or(AppError::Unauthorized)?;
-    let (uid, version) = state.keys.check_media_token(token, db::now()).ok_or(AppError::Unauthorized)?;
+    let now = db::now();
+    let (uid, version, issuer) = state.keys.check_media_token(token, now).ok_or(AppError::Unauthorized)?;
+    let valid:bool = if let Some(tid)=issuer.strip_prefix('t') {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_tokens WHERE id=? AND user_id=? AND revoked=0
+            AND (expires_at IS NULL OR expires_at>?) AND scopes!='lost')")
+            .bind(tid).bind(uid).bind(now).fetch_one(&state.db).await?
+    } else if let Some(sid)=issuer.strip_prefix('s') {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_sessions WHERE id=? AND user_id=? AND revoked=0 AND expires_at>?)")
+            .bind(sid).bind(uid).bind(now).fetch_one(&state.db).await?
+    } else { false };
+    if !valid { return Err(AppError::Unauthorized); }
     let row: Option<(String, String, i64, i64)> =
         sqlx::query_as("SELECT username, role, session_version, totp_enabled FROM users WHERE id = ?").bind(uid).fetch_optional(&state.db).await?;
     // Changing the password (or signing out everywhere) invalidates media links too.
@@ -362,7 +376,7 @@ async fn media_link_user(parts: &Parts, state: &AppState) -> Result<AuthUser, Ap
 }
 
 /// The signed-in user (cookie/JWT session or scoped API token).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthUser {
     pub id: i64,
@@ -435,7 +449,7 @@ impl FromRequestParts<AppState> for AuthUser {
             let Some((tid, uid, scopes_str, exp, username, role, totp_enabled)) = row else {
                 return Err(AppError::Unauthorized);
             };
-            if exp.is_some_and(|e| e < now) {
+            if exp.is_some_and(|e| e <= now) {
                 return Err(AppError::Unauthorized);
             }
             let _ = sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
@@ -450,8 +464,14 @@ impl FromRequestParts<AppState> for AuthUser {
                 .filter(|s| !s.is_empty())
                 .collect();
             // A phone marked lost may only learn that it's lost and confirm it wiped itself.
-            if scopes.iter().any(|s| s == "lost") && !parts.uri.path().ends_with("/device/status") && !parts.uri.path().ends_with("/device/wiped") {
+            let uri = parts.extensions.get::<axum::extract::OriginalUri>().map_or(&parts.uri, |o| &o.0);
+            let path = uri.path().strip_prefix("/api/v1").or_else(||uri.path().strip_prefix("/api")).unwrap_or(uri.path());
+            if scopes.iter().any(|s| s == "lost") && !matches!(path,"/device/status" | "/device/wiped") {
                 return Err(AppError::Unauthorized);
+            }
+            if path.starts_with("/auth/") && !matches!(path,"/auth/me" | "/auth/profile" | "/auth/logout")
+                && !scopes.iter().any(|s|s=="admin") {
+                return Err(AppError::Forbidden("Account management requires a signed-in session".into()));
             }
             return Ok(Self {
                 id: uid,
@@ -608,7 +628,7 @@ fn validate_role(role: &str) -> ApiResult<()> {
 // Core auth handlers
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusResponse {
     setup_required: bool,
@@ -616,6 +636,8 @@ pub struct StatusResponse {
     passkeys_available: bool,
 }
 
+#[utoipa::path(get, path = "/api/v1/auth/status", tag = "auth",
+    responses((status = 200, body = StatusResponse), (status = 401, description = "Unauthenticated"), (status = 429, description = "Rate limited")))]
 pub async fn status(State(state): State<AppState>, mut parts: Parts) -> ApiResult<Json<StatusResponse>> {
     let (users,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&state.db)
@@ -632,7 +654,7 @@ pub async fn status(State(state): State<AppState>, mut parts: Parts) -> ApiResul
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Credentials {
     username: String,
@@ -648,6 +670,8 @@ pub struct Credentials {
     approval_nonce: Option<String>,
 }
 
+#[utoipa::path(post, path = "/api/v1/auth/setup", tag = "auth", request_body = Credentials,
+    responses((status = 200, body = AuthUser), (status = 401, description = "Unauthenticated"), (status = 429, description = "Rate limited")))]
 pub async fn setup(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -694,7 +718,7 @@ pub async fn setup(
     ))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(untagged)]
 pub enum LoginResult {
     MfaChallenge {
@@ -712,6 +736,8 @@ pub enum LoginResult {
     Authenticated(AuthUser),
 }
 
+#[utoipa::path(post, path = "/api/v1/auth/login", tag = "auth", request_body = Credentials,
+    responses((status = 200, body = LoginResult), (status = 401, description = "Unauthenticated"), (status = 429, description = "Rate limited")))]
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -828,6 +854,8 @@ pub async fn logout(State(state): State<AppState>, mut parts: Parts, jar: Cookie
     jar.remove(removal_cookie())
 }
 
+#[utoipa::path(get, path = "/api/v1/auth/me", tag = "auth",
+    responses((status = 200, body = AuthUser), (status = 401, description = "Unauthenticated"), (status = 429, description = "Rate limited")))]
 pub async fn me(user: AuthUser) -> Json<AuthUser> {
     Json(user)
 }

@@ -92,12 +92,15 @@ runcmd:
     run("genisoimage", "-output", seed, "-volid", "cidata", "-joliet", "-rock", "user-data", "meta-data", cwd=work)
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
     encoded = base64.b64encode((Path(__file__).parents[1] / "get-feather.sh").read_bytes()).decode()
+    public = base64.b64encode(Path("release.pem").read_bytes()).decode()
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with boot(work, bios=True, extra=["-cdrom", str(seed)]) as guest:
                 guest.run("/usr/bin/cloud-init", "status", "--wait", timeout=480)
                 guest.run("/bin/sh", "-ec", f"echo {encoded} | base64 -d >/run/get-feather.sh")
+                guest.run("/bin/sh", "-ec", "mkdir -p /etc/feather-release-keys; "
+                          f"echo {public} | base64 -d >/etc/feather-release-keys/release.pem")
                 guest.run("/usr/bin/env", f"FEATHER_RELEASE_BASE=http://10.0.2.2:{server.server_port}",
                           "/bin/bash", "/run/get-feather.sh", tag, timeout=2400)
                 shutdown(guest)

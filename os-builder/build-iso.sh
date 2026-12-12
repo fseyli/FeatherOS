@@ -15,7 +15,7 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="0.4.0"
+VERSION="0.5.0"
 ARCH="amd64"
 BINARY=""
 WORK_DIR="$SCRIPT_DIR/build"
@@ -97,6 +97,7 @@ smartmontools
 restic
 nftables
 nut-client
+openssl
 rsync
 python3
 qemu-guest-agent
@@ -143,6 +144,9 @@ fi
 
 log "adding Feather OS"
 INC=config/includes.chroot
+if [[ -n "${FEATHER_RELEASE_PUBLIC_KEY:-}" ]]; then
+  install -D -m 0644 "$FEATHER_RELEASE_PUBLIC_KEY" "$INC/etc/feather-release-keys/release.pem"
+fi
 install -D -m 0755 "$BINARY" "$INC/usr/local/bin/feather-daemon"
 for extra in feather-agent feather; do
   [[ -x "$(dirname "$BINARY")/$extra" ]] || die "$extra not found next to $BINARY (cargo build --release --workspace)"

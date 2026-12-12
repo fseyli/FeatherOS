@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/fseyli/FeatherOS/main/os-builder/get-feather.sh | sudo bash
 #
-# Downloads the latest release, checks its SHA-256, and runs install.sh
+# Downloads the latest release, checks the signed SHA-256 list, and runs install.sh
 # (Docker, ZFS, Samba, the /DATA layout and the Feather services).
 # Pass a version to pin one:  ... | sudo bash -s -- v0.2.0
 set -Eeuo pipefail
@@ -24,6 +24,7 @@ if [[ "$VERSION" == "latest" ]]; then
   VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
   [[ -n "$VERSION" ]] || die "couldn't find the latest release of $REPO"
 fi
+[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || die "Invalid version"
 BASE="${FEATHER_RELEASE_BASE:-https://github.com/$REPO/releases/download/$VERSION}"
 NAME="feather-os-v${VERSION#v}-linux-${ARCH}.tar.gz"
 WORK="$(mktemp -d)"
@@ -32,20 +33,31 @@ trap 'rm -rf "$WORK"' EXIT
 say "downloading Feather OS $VERSION"
 curl -fSL --progress-bar -o "$WORK/$NAME" "$BASE/$NAME"
 curl -fsSL -o "$WORK/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"
-( cd "$WORK" && grep " $NAME\$" SHA256SUMS.txt | sha256sum -c - ) || die "checksum mismatch: the download is damaged"
+curl -fsSL -o "$WORK/SHA256SUMS.txt.sig" "$BASE/SHA256SUMS.txt.sig"
+command -v openssl >/dev/null || { apt-get update && apt-get install -y openssl; }
+trusted=/etc/feather-release-keys
+verified=
+for key in "$trusted"/*.pem; do
+  [[ -f "$key" ]] || continue
+  if openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in "$WORK/SHA256SUMS.txt" -sigfile "$WORK/SHA256SUMS.txt.sig"; then
+    verified=yes
+    break
+  fi
+done
+[[ "$verified" == yes ]] || die "No trusted release signature. Provision the release public key under $trusted first."
+check_file() {
+  local expected
+  expected="$(awk -v name="$1" '$2==name {print $1}' "$WORK/SHA256SUMS.txt")"
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "Missing or ambiguous checksum"
+  (cd "$WORK" && printf '%s  %s\n' "$expected" "$1" | sha256sum -c -) || die "Checksum mismatch"
+}
+check_file "$NAME"
 
 say "getting the installer"
-if [[ $VERSION == v0.1.0 ]]; then
-  # Legacy releases did not bundle the provisioner.
-  curl -fsSL -o "$WORK/src.tar.gz" "https://github.com/$REPO/archive/refs/tags/$VERSION.tar.gz"
-  mkdir "$WORK/src"
-  tar -xzf "$WORK/src.tar.gz" --strip-components=1 -C "$WORK/src"
-else
-  curl -fsSL -o "$WORK/feather-install.tar.gz" "$BASE/feather-install.tar.gz"
-  ( cd "$WORK" && grep -F '  feather-install.tar.gz' SHA256SUMS.txt | sha256sum -c - ) || die "installer checksum mismatch"
-  mkdir "$WORK/src"
-  tar -xzf "$WORK/feather-install.tar.gz" -C "$WORK/src"
-fi
+curl -fsSL -o "$WORK/feather-install.tar.gz" "$BASE/feather-install.tar.gz"
+check_file feather-install.tar.gz
+mkdir "$WORK/src"
+tar -xzf "$WORK/feather-install.tar.gz" -C "$WORK/src"
 SRC="$WORK/src"
 mkdir -p "$WORK/bin"
 tar -xzf "$WORK/$NAME" -C "$WORK/bin"

@@ -29,7 +29,8 @@ fn default_limit() -> i64 {
 /// Recent jobs, newest first.
 #[utoipa::path(get, path = "/api/v1/jobs", tag = "jobs", params(ListQuery),
     responses((status = 200, body = [Job]), (status = 401, description = "not signed in")))]
-pub async fn list(_user: AuthUser, State(state): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult<Json<Vec<Job>>> {
+pub async fn list(user: AuthUser, State(state): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult<Json<Vec<Job>>> {
+    user.require_admin()?;
     Ok(Json(state.jobs.list(q.limit).await?))
 }
 
@@ -56,11 +57,12 @@ pub struct JobDetail {
 #[utoipa::path(get, path = "/api/v1/jobs/{id}", tag = "jobs", params(("id" = String, Path), LogQuery),
     responses((status = 200, body = JobDetail), (status = 404, description = "no such job")))]
 pub async fn get(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> ApiResult<Json<JobDetail>> {
+    user.require_admin()?;
     let job = state.jobs.get(&id).await?.ok_or(AppError::NotFound)?;
     let log = state.jobs.log(&id, q.after, q.limit).await?;
     Ok(Json(JobDetail { job, log }))
@@ -85,12 +87,15 @@ pub async fn cancel(
 
 /// `GET /api/jobs/{id}/events` (WebSocket): `job`, the stored lines, live
 /// lines, then `done` or `error`.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/events", tag = "jobs", params(("id" = String, Path)),
+    responses((status = 101, description = "WebSocket upgrade"), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn events(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
     upgrade: WebSocketUpgrade,
 ) -> ApiResult<Response> {
+    user.require_admin()?;
     let events = state.jobs.follow(&id).await?.ok_or(AppError::NotFound)?;
     Ok(upgrade.on_upgrade(move |socket| forward(socket, events)))
 }

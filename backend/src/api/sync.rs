@@ -82,6 +82,17 @@ fn valid_segment(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+fn check_destination(root: &Path, path: &Path) -> ApiResult<()> {
+    for part in path.ancestors().take_while(|p| *p != root) {
+        match std::fs::symlink_metadata(part) {
+            Ok(meta) if meta.is_symlink() => return Err(AppError::Forbidden("Invalid backup path".into())),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_rel_path(rel: &str) -> Result<PathBuf, AppError> {
     let clean = rel.replace('\\', "/");
     let mut out = PathBuf::new();
@@ -183,11 +194,15 @@ pub async fn check_delta(
     let root = std::fs::canonicalize(&state.cfg.files_root)
         .map_err(|_| AppError::Unavailable(format!("{} does not exist", state.cfg.files_root.display())))?;
     let base = root.join("Backups").join(&body.device_id).join(&body.target_folder);
+    check_destination(&root, &base)?;
+    super::access::sync_owner(&state,&user,&body.device_id).await?;
     let checked_count = body.files.len();
     let mut checks = Vec::with_capacity(body.files.len());
     for f in body.files {
         let rel = sanitize_rel_path(&f.rel_path)?;
-        checks.push((base.join(rel), f));
+        let path = base.join(rel);
+        check_destination(&root,&path)?;
+        checks.push((path, f));
     }
     let (up_to_date_count, missing_or_modified, need_hash, partial) = tokio::task::spawn_blocking(move || {
         let mut up = 0usize;
@@ -289,6 +304,8 @@ pub async fn upload_file(
     let root = std::fs::canonicalize(&state.cfg.files_root)
         .map_err(|_| AppError::Unavailable(format!("{} does not exist", state.cfg.files_root.display())))?;
     let dest = root.join("Backups").join(device_id).join(target_folder).join(&rel);
+    check_destination(&root,&dest)?;
+    super::access::sync_owner(&state,&user,device_id).await?;
     feather_core::volumes::require(&dest,false)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| AppError::Internal(e.into()))?;
@@ -318,7 +335,7 @@ pub async fn upload_file(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 pub struct ChunkQuery {
     device_id: String,
@@ -360,15 +377,20 @@ fn chunk_target(state: &AppState, q: &ChunkQuery) -> ApiResult<PathBuf> {
     let root = std::fs::canonicalize(&state.cfg.files_root)
         .map_err(|_| AppError::Unavailable(format!("{} does not exist", state.cfg.files_root.display())))?;
     let dest = root.join("Backups").join(&q.device_id).join(&q.target_folder).join(rel);
+    check_destination(&root,&dest)?;
+    check_destination(&root,&chunk_partial(&dest,q)?)?;
     feather_core::volumes::require(&dest,false)?;
     Ok(dest)
 }
 
 /// `GET /api/v1/sync/chunk?deviceId=&targetFolder=&relPath=` — bytes already
 /// received for a chunked backup upload, so a stopped upload can resume.
+#[utoipa::path(get, path = "/api/v1/sync/chunk", tag = "sync", params(ChunkQuery),
+    responses((status = 200, body = Object), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn chunk_status(State(state): State<AppState>, user: AuthUser, Query(q): Query<ChunkQuery>) -> ApiResult<Json<Value>> {
     user.require_scope("files")?;
     let dest = chunk_target(&state, &q)?;
+    super::access::sync_owner(&state,&user,&q.device_id).await?;
     let received = tokio::fs::metadata(chunk_partial(&dest, &q)?).await.map(|m| m.len()).unwrap_or(0);
     Ok(Json(json!({ "received": received })))
 }
@@ -377,6 +399,8 @@ pub async fn chunk_status(State(state): State<AppState>, user: AuthUser, Query(q
 /// — one piece of a backup file. Files of any size arrive this way; when the
 /// last piece is in, the whole file is checked against `sha256` before it
 /// replaces the old copy.
+#[utoipa::path(put, path = "/api/v1/sync/chunk", tag = "sync", params(ChunkQuery), request_body(content = Vec<u8>, content_type="application/octet-stream"),
+    responses((status = 200, body = Object), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn upload_chunk(
     State(state): State<AppState>,
     user: AuthUser,
@@ -386,6 +410,7 @@ pub async fn upload_chunk(
     user.require_scope("files")?;
     let total = q.total.ok_or_else(|| AppError::BadRequest("total size is required".into()))?;
     let dest = chunk_target(&state, &q)?;
+    super::access::sync_owner(&state,&user,&q.device_id).await?;
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }

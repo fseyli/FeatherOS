@@ -115,12 +115,15 @@ pub async fn issue_device_token(
 
     let scopes = if role == "admin" {
         vec!["read".into(), "files".into(), "apps".into(), "storage".into(), "admin".into()]
+    } else if role == "viewer" {
+        vec!["read".into()]
     } else {
         vec!["read".into(), "files".into()]
     };
     let scopes_str = scopes.join(",");
     let now = db::now();
 
+    let mut tx = state.db.begin().await?;
     let tok_res = sqlx::query(
         "INSERT INTO api_tokens (user_id, name, token_hash, prefix, scopes, created_at)
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -131,7 +134,7 @@ pub async fn issue_device_token(
     .bind(&token_prefix)
     .bind(&scopes_str)
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     let api_token_id = tok_res.last_insert_rowid();
 
@@ -146,9 +149,10 @@ pub async fn issue_device_token(
     .bind(now)
     .bind(addr.ip().to_string())
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     db::audit(
         &state.db,
         Some(&username),
@@ -228,15 +232,17 @@ pub async fn revoke_device(
         return Err(AppError::Forbidden("cannot revoke another user's device".into()));
     }
 
+    let mut tx = state.db.begin().await?;
     sqlx::query("UPDATE api_tokens SET revoked = 1 WHERE id = ?")
         .bind(token_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM companion_devices WHERE id = ?")
         .bind(id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
 
+    tx.commit().await?;
     db::audit(&state.db, Some(&user.username), "companion.device_revoked", Some(&device_name), Some(addr.ip())).await;
     Ok(Json(json!({ "revoked": true })))
 }

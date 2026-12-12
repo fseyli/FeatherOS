@@ -53,7 +53,8 @@ install -m 0755 "$BIN_DIR/feather-daemon" "$STAGE/feather-daemon"
 install -m 0755 "$BIN_DIR/feather-agent"  "$STAGE/feather-agent"
 install -m 0755 "$BIN_DIR/feather"        "$STAGE/feather"
 
-tar -C "$STAGE" -czf "$ARCHIVE_PATH" feather-daemon feather-agent feather
+python3 "$(dirname "$0")/signing.py" payload "$STAGE" "${FEATHER_SIGNING_KEY:?Set FEATHER_SIGNING_KEY to the external Ed25519 private key path}" "$VERSION" "$ARCH"
+tar -C "$STAGE" -czf "$ARCHIVE_PATH" feather-daemon feather-agent feather release.json release.json.sig
 
 SHA256="$(sha256sum "$ARCHIVE_PATH" | awk '{print $1}')"
 SIZE="$(stat -c%s "$ARCHIVE_PATH" 2>/dev/null || stat -f%z "$ARCHIVE_PATH")"

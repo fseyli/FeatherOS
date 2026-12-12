@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "feather-agent"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "feather-core",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "feather-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "feather-core",
  "serde_json",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "feather-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "feather-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "feather-installer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",

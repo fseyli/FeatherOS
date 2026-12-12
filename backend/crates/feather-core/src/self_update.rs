@@ -5,7 +5,7 @@
 //! installs as well as image installs:
 //! - Downloads and verifies SHA-256 checksums before touching installed binaries.
 //! - Pre-flight validates ELF header, CPU architecture, and `--version` execution.
-//! - Backs up the running binaries to `/var/lib/featheros/updates/rollback/`.
+//! - Backs up the running binaries to `/var/lib/feather-agent/updates/rollback/`.
 //! - Atomically swaps `/usr/local/bin/{feather-daemon,feather-agent,feather}` via `rename(2)`.
 //! - Restarts services via a detached `systemd-run` watchdog that verifies `/api/v1/health`
 //!   and automatically rolls back to the previous version if the new build fails to start.
@@ -24,8 +24,9 @@ use crate::{CoreError, exec, protocol::Event};
 
 pub const UPDATES_DIR: &str = "/var/lib/featheros/updates";
 pub const INCOMING_DIR: &str = "/var/lib/featheros/updates/incoming";
-pub const STAGING_DIR: &str = "/var/lib/featheros/updates/staging";
-pub const ROLLBACK_DIR: &str = "/var/lib/featheros/updates/rollback";
+const PRIVATE: &str = "/var/lib/feather-agent/updates";
+pub const STAGING_DIR: &str = "/var/lib/feather-agent/updates/staging";
+pub const ROLLBACK_DIR: &str = "/var/lib/feather-agent/updates/rollback";
 pub const BIN_DIR: &str = "/usr/local/bin";
 pub const BINARIES: &[&str] = &["feather-daemon", "feather-agent", "feather"];
 
@@ -246,8 +247,8 @@ pub fn validate_archive_path(raw: &str) -> Result<PathBuf, CoreError> {
     if s.split('/').any(|p| p == "..") {
         return Err(CoreError::bad("archive path may not contain `..`"));
     }
-    if !(s.starts_with(INCOMING_DIR)
-        || s.starts_with(UPDATES_DIR)
+    if !(Path::new(s).starts_with(INCOMING_DIR)
+        || Path::new(s).starts_with(UPDATES_DIR)
         || s.starts_with("/tmp/feather-update-"))
     {
         return Err(CoreError::forbidden(
@@ -444,7 +445,7 @@ pub async fn probe_host_status() -> SelfUpdateHostStatus {
         && Path::new(ROLLBACK_DIR).join("feather-daemon").is_file()
         && Path::new(ROLLBACK_DIR).join("feather-agent").is_file();
 
-    let last_update: Option<LastUpdateRecord> = std::fs::read_to_string(Path::new(UPDATES_DIR).join("last-update.json"))
+    let last_update: Option<LastUpdateRecord> = std::fs::read_to_string(Path::new(PRIVATE).join("last-update.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
@@ -527,23 +528,18 @@ pub fn verify_elf_for_host(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Locate the extracted binaries inside a staging directory (flat or 1-level nested folder).
-fn locate_staged_binaries(stage_dir: &Path) -> Result<PathBuf, CoreError> {
-    let has_all = |dir: &Path| BINARIES.iter().all(|b| dir.join(b).is_file());
-    if has_all(stage_dir) {
-        return Ok(stage_dir.to_path_buf());
+const VERIFIER: &str = include_str!("release_verify.py");
+
+async fn verify_release(args: &[&str]) -> Result<String, CoreError> {
+    let output = tokio::time::timeout(Duration::from_secs(300),
+        tokio::process::Command::new("/usr/bin/python3").args(["-I", "-c", VERIFIER])
+            .args(args).kill_on_drop(true).output()
+    ).await.map_err(|_| CoreError::internal("verification timed out"))?
+        .map_err(|_| CoreError::internal("cannot run verifier"))?;
+    if !output.status.success() {
+        return Err(CoreError::bad("Release signature, package contents or database verification failed"));
     }
-    if let Ok(entries) = std::fs::read_dir(stage_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() && has_all(&p) {
-                return Ok(p);
-            }
-        }
-    }
-    Err(CoreError::bad(
-        "update archive must contain `feather-daemon`, `feather-agent`, and `feather` binaries",
-    ))
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// Read configured HTTP port from `/etc/featheros/config.toml` (defaults to 8080).
@@ -570,14 +566,14 @@ async fn spawn_restart_watchdog(
     tx: &mpsc::Sender<Event>,
 ) -> Result<(), CoreError> {
     let health_port = detect_health_port();
-    let script_path = Path::new(UPDATES_DIR).join("apply-restart.sh");
+    let script_path = Path::new(PRIVATE).join("apply-restart.sh");
     let script = r#"#!/usr/bin/env bash
 set -uo pipefail
 FROM_VER="${1:-unknown}"
 TO_VER="${2:-unknown}"
 PORT="${3:-8080}"
-ROLLBACK_DIR="/var/lib/featheros/updates/rollback"
-STATUS_FILE="/var/lib/featheros/updates/last-update.json"
+ROLLBACK_DIR="/var/lib/feather-agent/updates/rollback"
+STATUS_FILE="/var/lib/feather-agent/updates/last-update.json"
 
 write_status() {
   local st="$1" msg="$2"
@@ -611,7 +607,12 @@ if [[ "$healthy" -eq 1 ]]; then
   exit 0
 fi
 
-# Automatic rollback if the new version failed health check!
+# Never boot old code against an incompatible or partially migrated schema.
+if ! live="$(python3 -I /var/lib/feather-agent/updates/check.py schema)" ||
+   [[ -z "$live" || "$live" != "$(cat "$ROLLBACK_DIR/schema")" ]]; then
+  write_status "failed" "Database changed. Recover the verified database checkpoint before restoring older binaries."
+  exit 1
+fi
 if [[ -f "${ROLLBACK_DIR}/feather-daemon" && -f "${ROLLBACK_DIR}/feather-agent" ]]; then
   for bin in feather-daemon feather-agent feather; do
     if [[ -f "${ROLLBACK_DIR}/${bin}" ]]; then
@@ -628,8 +629,10 @@ else
 fi
 exit 1
 "#;
-    std::fs::create_dir_all(UPDATES_DIR)
-        .map_err(|e| CoreError::internal(format!("cannot create {UPDATES_DIR}: {e}")))?;
+    std::fs::create_dir_all(PRIVATE)
+        .map_err(|e| CoreError::internal(format!("cannot create {PRIVATE}: {e}")))?;
+    crate::durable::replace(&Path::new(PRIVATE).join("check.py"), VERIFIER.as_bytes()).await
+        .map_err(|_| CoreError::internal("cannot save rollback verifier"))?;
     std::fs::write(&script_path, script)
         .map_err(|e| CoreError::internal(format!("cannot write watchdog script: {e}")))?;
     let _ = exec::run("chmod", &["0755".into(), script_path.to_string_lossy().into()], None, Duration::from_secs(5)).await;
@@ -680,55 +683,13 @@ pub async fn install_archive_stream(
         return Err(CoreError::not_found(format!("archive not found: {}", archive.display())));
     }
 
-    // 1. Verify SHA-256 checksum on disk inside the root agent
-    emit(tx, "stdout", format!("Verifying archive integrity ({})…", archive.display())).await;
-    let sum_out = exec::run("sha256sum", &[archive.to_string_lossy().into()], None, Duration::from_secs(60)).await?;
-    if sum_out.code != 0 {
-        return Err(CoreError::internal(format!("sha256sum failed: {}", sum_out.stderr.trim())));
-    }
-    let actual_sha = sum_out
-        .stdout
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if let Some(expected) = expected_sha256 {
-        let exp = validate_sha256(expected)?;
-        if actual_sha != exp {
-            return Err(CoreError::bad(format!(
-                "SHA-256 mismatch! Expected {exp}, got {actual_sha}. Aborting update."
-            )));
-        }
-        emit(tx, "stdout", format!("SHA-256 verified: {actual_sha}")).await;
-    } else {
-        emit(tx, "stdout", format!("Archive SHA-256: {actual_sha}")).await;
-    }
-
-    // 2. Extract to an isolated staging directory
+    std::fs::create_dir_all(STAGING_DIR).map_err(|_| CoreError::internal("cannot create staging root"))?;
     let stage = PathBuf::from(STAGING_DIR).join(format!("stage-{}", now_unix()));
-    std::fs::create_dir_all(&stage)
-        .map_err(|e| CoreError::internal(format!("cannot create staging directory: {e}")))?;
-
+    std::fs::create_dir(&stage).map_err(|_| CoreError::internal("cannot reserve staging directory"))?;
     let result: Result<i32, CoreError> = async {
-        emit(tx, "stdout", "Extracting update package into staging directory…").await;
-        let tar_out = exec::run(
-            "tar",
-            &[
-                "-xzf".into(),
-                archive.to_string_lossy().into(),
-                "-C".into(),
-                stage.to_string_lossy().into(),
-                "--no-same-owner".into(),
-            ],
-            None,
-            Duration::from_secs(120),
-        )
-        .await?;
-        if tar_out.code != 0 {
-            return Err(CoreError::bad(format!("tar extraction failed: {}", tar_out.stderr.trim())));
-        }
-
-        let bin_root = locate_staged_binaries(&stage)?;
+        let signed = verify_release(&[archive.to_str().unwrap_or_default(),stage.to_str().unwrap_or_default(),
+            host_arch(),target_version.trim(),expected_sha256.unwrap_or_default()]).await?;
+        let bin_root = &stage;
         emit(tx, "stdout", "Running pre-flight ELF & executable checks on new binaries…").await;
         for bin in BINARIES {
             let p = bin_root.join(bin);
@@ -748,6 +709,10 @@ pub async fn install_archive_stream(
         )
         .await;
 
+        if signed != new_daemon_ver || signed != new_agent_ver {
+            return Err(CoreError::bad("installed version does not match signed metadata"));
+        }
+        let schema = verify_release(&["schema"]).await?;
         // 3. Back up current installed binaries to rollback slot
         let from_version = read_binary_version(Path::new(BIN_DIR).join("feather-daemon"))
             .await
@@ -773,7 +738,10 @@ pub async fn install_archive_stream(
             binaries: backed_up,
         };
         let meta_json = serde_json::to_string_pretty(&meta).unwrap_or_default();
-        let _ = std::fs::write(rollback_dir.join("rollback.json"), meta_json);
+        crate::durable::replace(&rollback_dir.join("schema"), schema.as_bytes()).await
+            .map_err(|_| CoreError::internal("cannot record database schema"))?;
+        crate::durable::replace(&rollback_dir.join("rollback.json"), meta_json.as_bytes()).await
+            .map_err(|_| CoreError::internal("cannot record rollback snapshot"))?;
         emit(tx, "stdout", format!("Saved rollback snapshot of v{from_version} to {ROLLBACK_DIR}")).await;
 
         // 4. Atomically install new binaries into /usr/local/bin
@@ -803,12 +771,7 @@ pub async fn install_archive_stream(
         emit(tx, "stdout", "All 3 binaries swapped atomically (config, database, and Docker stacks untouched).").await;
 
         // 5. Spawn detached restart watchdog with automatic rollback on failure
-        let resolved_target = if target_version.trim().is_empty() {
-            new_daemon_ver.as_str()
-        } else {
-            target_version.trim()
-        };
-        spawn_restart_watchdog(&from_version, resolved_target, tx).await?;
+        spawn_restart_watchdog(&from_version, &signed, tx).await?;
         Ok(0)
     }
     .await;
@@ -834,6 +797,10 @@ pub async fn rollback_stream(tx: &mpsc::Sender<Event>) -> Result<i32, CoreError>
         .await
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
+    let actual = verify_release(&["schema"]).await?;
+    if actual.is_empty() || std::fs::read_to_string(rollback_dir.join("schema")).ok().as_ref() != Some(&actual) {
+        return Err(CoreError::bad("Incompatible database schema. Restore the verified recovery point first."));
+    }
     emit(tx, "stdout", format!("Validating rollback snapshot v{}…", meta.version)).await;
     for bin in &meta.binaries {
         let p = rollback_dir.join(bin);

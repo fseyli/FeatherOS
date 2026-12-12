@@ -59,6 +59,7 @@ pub async fn save_bookmark(
     if change.saved {
         let root = Root::open(&state)?;
         let folder = root.existing(&change.path)?;
+        super::access::Access::for_user(&state, &user).await?.check(&folder)?;
         if !folder.is_dir() {
             return Err(AppError::BadRequest("bookmarks must point to a folder".into()));
         }
@@ -226,7 +227,8 @@ pub(crate) async fn purge_entry(state: &AppState, id: i64) -> ApiResult<()> {
     Ok(())
 }
 
-pub async fn list_trash(State(state): State<AppState>, _user: AuthUser) -> ApiResult<Json<Value>> {
+pub async fn list_trash(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
+    user.require_admin()?;
     let items: Vec<TrashItem> = sqlx::query_as(
         "SELECT id, trash_name, original_virtual_path, is_dir != 0 AS is_dir, size_bytes, deleted_by, deleted_at
          FROM file_trash_items ORDER BY deleted_at DESC",
@@ -344,9 +346,10 @@ pub struct FileSnapshotVersion {
 
 pub async fn list_path_snapshots(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<SnapshotPathQuery>,
 ) -> ApiResult<Json<Value>> {
+    user.require_admin()?;
     let root = Root::open(&state)?;
     let real = root.existing(&q.path)?;
     let vpath = root.to_virtual(&real);
@@ -519,7 +522,8 @@ pub struct CreateShareLinkBody {
     max_downloads: Option<i64>,
 }
 
-pub async fn list_links(State(state): State<AppState>, _user: AuthUser) -> ApiResult<Json<Value>> {
+pub async fn list_links(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
+    user.require_admin()?;
     let links: Vec<ShareLinkPublic> = sqlx::query_as(
         "SELECT id, token, virtual_path, created_by,
                 (password_hash IS NOT NULL AND password_hash != '') AS has_password,
@@ -683,7 +687,7 @@ pub async fn download_shared(
     };
 
     if let Some(exp) = expires_at
-        && db::now() > exp
+        && db::now() >= exp
     {
         return Err(AppError::BadRequest("this share link has expired".into()));
     }
@@ -732,10 +736,10 @@ pub async fn download_shared(
         }
     }
 
-    let _ = sqlx::query("UPDATE file_share_links SET download_count = download_count + 1 WHERE id = ?")
-        .bind(id)
-        .execute(&state.db)
-        .await;
+    let claimed = sqlx::query("UPDATE file_share_links SET download_count = download_count + 1
+        WHERE id=? AND (expires_at IS NULL OR expires_at>?) AND (max_downloads IS NULL OR download_count<max_downloads)")
+        .bind(id).bind(db::now()).execute(&state.db).await?;
+    if claimed.rows_affected() != 1 { return Err(AppError::NotFound); }
     super::insights::record_receipt(&state, "files", id, &parts.headers, "download").await;
 
     let mut serve_parts = parts;

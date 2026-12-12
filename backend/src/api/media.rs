@@ -126,6 +126,8 @@ async fn create(user: AuthUser, State(state): State<AppState>, Path(kind): Path<
         return Err(AppError::BadRequest("library name must contain 1 to 80 visible characters".into()));
     }
     let path = indexer::normalize_path(&input.path)?;
+    let root = super::files::Root::open(&state)?;
+    super::access::Access::for_user(&state, &user).await?.check(&root.existing(&path)?)?;
     let scan_path = path.clone();
     let state_for_path = state.clone();
     tokio::task::spawn_blocking(move || {
@@ -614,7 +616,7 @@ async fn media_token(user: AuthUser, State(state): State<AppState>) -> ApiResult
     user.require_scope("read")?;
     let version: i64 = sqlx::query_scalar("SELECT session_version FROM users WHERE id = ?").bind(user.id).fetch_one(&state.db).await?;
     let expires = db::now() + 12 * 3600;
-    Ok(Json(serde_json::json!({ "token": state.keys.media_token(user.id, version, expires), "expiresAt": expires })))
+    Ok(Json(serde_json::json!({ "token": state.keys.media_token(&user, version, expires), "expiresAt": expires })))
 }
 
 // ---------------------------------------------------------------------------

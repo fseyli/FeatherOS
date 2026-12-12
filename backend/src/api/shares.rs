@@ -173,7 +173,8 @@ pub struct SharesOverview {
 }
 
 /// `GET /api/shares`
-pub async fn list(_user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<SharesOverview>> {
+pub async fn list(user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<SharesOverview>> {
+    user.require_admin()?;
     Ok(Json(SharesOverview {
         shares: all_shares(&state).await?,
         samba_installed: FsPath::new(feather_core::policy::SMB_CONF).exists(),
@@ -292,7 +293,8 @@ pub async fn remove(user: AuthUser, State(state): State<AppState>, headers: axum
 // ---------------------------------------------------------------------------
 
 /// `GET /api/shares/users` — accounts that can sign in to SMB shares.
-pub async fn smb_users(_user: AuthUser) -> ApiResult<Json<Vec<String>>> {
+pub async fn smb_users(user: AuthUser) -> ApiResult<Json<Vec<String>>> {
+    user.require_admin()?;
     let out = match sys::run("pdbedit", ["-L"], None, sys::SHORT).await {
         Ok(out) if out.success() => out.stdout,
         Ok(_) | Err(AppError::Unavailable(_)) => return Ok(Json(Vec::new())),

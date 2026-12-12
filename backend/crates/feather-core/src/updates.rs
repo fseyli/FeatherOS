@@ -320,6 +320,10 @@ pub fn redact_secrets(raw: &str) -> String {
             || lower.contains("authorization: bearer")
             || lower.contains("fth_")
             || lower.contains("privatekey")
+            || lower.contains(['/', '\\', '@', '%', '?'])
+            || ["token", "authorization", "cookie", "bearer", "credential", "passphrase",
+                "api_key", "apikey", "api-key", "jwt", "fmt_", "enc:v1:", "session", "pwd="]
+                .iter().any(|key| lower.contains(key))
         {
             out.push_str("[REDACTED SENSITIVE LINE]\n");
         } else {
@@ -343,19 +347,21 @@ pub async fn build_support_bundle() -> String {
     let rauc = probe_rauc_status().await;
     sections.push(format!(
         "=== RAUC A/B Status ===\n{}\n",
-        serde_json::to_string_pretty(&rauc).unwrap_or_default()
+        format_args!("Available: {}. Slots: {}",rauc.available,rauc.slots.len())
     ));
 
     if cfg!(target_os = "linux") {
         for (title, prog, args) in [
-            ("Boot Journal (last 200 lines)", "journalctl", vec!["-b", "-n", "200", "--no-pager"]),
-            ("Block Devices", "lsblk", vec!["-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT"]),
+            // Count boot errors without exporting arbitrary application messages.
+            ("Boot errors", "journalctl", vec!["-b","-p","err","-n","200","--no-pager","-o","cat"]),
+            ("Block Devices", "lsblk", vec!["-o", "KNAME,SIZE,FSTYPE"]),
             ("Failed Units", "systemctl", vec!["--failed", "--no-pager"]),
         ] {
             let owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
             let text = match exec::run(prog, &owned, None, Duration::from_secs(10)).await {
-                Ok(out) => format!("{}{}", out.stdout, out.stderr),
-                Err(e) => format!("unavailable: {e}"),
+                Ok(out) if out.code == 0 && prog == "lsblk" => out.stdout,
+                Ok(out) if out.code == 0 => format!("{} lines",out.stdout.lines().count()),
+                _ => "unavailable".into(),
             };
             sections.push(format!("=== {title} ===\n{text}\n"));
         }
@@ -410,5 +416,9 @@ mod tests {
         assert!(clean.contains("after line"));
         assert!(!clean.contains("fth_1234"));
         assert!(!clean.contains("abcdef"));
+        for line in ["path=/DATA/Private/PRIVATE", "Cookie: auth=PRIVATE","api-key=PRIVATE",
+            "https://owner:PRIVATE@server", "Bearer PRIVATE", "C:\\Users\\PRIVATE", "passphrase=PRIVATE"] {
+            assert!(!redact_secrets(line).contains("PRIVATE"));
+        }
     }
 }

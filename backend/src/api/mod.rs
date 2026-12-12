@@ -1,3 +1,4 @@
+mod access;
 pub mod approvals;
 pub mod automation;
 pub mod buddy;
@@ -403,11 +404,16 @@ async fn health() -> Json<Value> {
 #[openapi(
     info(
         title = "Feather OS API",
-        version = "0.4.0",
+        version = "0.5.0",
         description = "Versioned API of the Feather OS server daemon (web desktop, CLI, and Feather Windows/Android companion clients)."
     ),
     paths(
         health,
+        auth::setup, auth::login, auth::me, auth::status,
+        jobs::events,
+        sync::chunk_status, sync::upload_chunk,
+        backups::overview, backups::create_job, backups::run_job,
+        cloud_update::overview, cloud_update::check_now, cloud_update::apply_update, cloud_update::rollback_update,
         jobs::list,
         jobs::get,
         jobs::cancel,
@@ -418,6 +424,10 @@ async fn health() -> Json<Value> {
         sync::upload_file,
     ),
     components(schemas(
+        auth::Credentials, auth::LoginResult, auth::AuthUser, auth::StatusResponse,
+        backups::BackupsOverview, backups::BackupDestination, backups::BackupJob, backups::BackupRun,
+        backups::ReadinessFactor, backups::RecoveryReadiness, backups::DayBucket, backups::CreateJobBody,
+        cloud_update::CloudUpdateOverview, cloud_update::CloudUpdateConfig, cloud_update::CloudCheckResult,
         crate::jobs::Job,
         crate::jobs::LogLine,
         jobs::JobDetail,

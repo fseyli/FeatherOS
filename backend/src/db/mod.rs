@@ -1,5 +1,7 @@
 //! SQLite connection pool, migrations and small shared queries.
 
+mod checkpoint;
+
 use std::{
     net::IpAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,9 +31,11 @@ pub async fn connect(cfg: &Config) -> anyhow::Result<SqlitePool> {
         .await
         .with_context(|| format!("cannot open database {}", path.display()))?;
 
+    let migrations = sqlx::migrate!("./migrations");
+    let latest = migrations.iter().map(|m|m.version).max().unwrap_or_default();
+    checkpoint::before_migration(&pool,&cfg.data_dir,latest).await?;
     stage_legacy_installer(&pool).await?;
-    sqlx::migrate!("./migrations")
-        .run(&pool)
+    migrations.run(&pool)
         .await
         .context("database migration failed")?;
 
@@ -184,6 +188,14 @@ mod tests {
             drop(app);
             db.close().await;
         }
+        let copies=std::fs::read_dir(dir.join("migration-backups")).unwrap()
+            .map(|entry|entry.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(copies.len(),1);
+        let copy=SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&copies[0])
+            .read_only(true)).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT username FROM installer_seed_users")
+            .fetch_one(&copy).await.unwrap(),"owner");
+        copy.close().await;
         remove_test_dir(&dir).await;
     }
 }

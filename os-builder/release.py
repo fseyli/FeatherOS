@@ -57,9 +57,14 @@ def verify(folder, tag, final=False):
     archive = f"feather-os-{tag}-linux-amd64.tar.gz"
     iso = f"feather-os-{ver}-amd64.iso"
     expected = {archive, iso, iso + ".sha256", "manifest.json", "feather-install.tar.gz"}
+    if version(tag)[1] >= 50000:
+        expected.update(["manifest.json.sig", "sbom.cdx.json", "release.pem"])
+        bom = json.loads((folder / "sbom.cdx.json").read_text())
+        if bom["metadata"]["component"]["version"] != ver or not bom["components"]:
+            raise ValueError("Missing or mismatched release inventory")
     if final:
         expected.update(["feather-android.apk", f"Feather_{ver}_x64-setup.exe"])
-    actual = {p.name for p in folder.iterdir()} - {"SHA256SUMS.txt"}
+    actual = {p.name for p in folder.iterdir()} - {"SHA256SUMS.txt", "SHA256SUMS.txt.sig"}
     if actual != expected:
         raise ValueError(f"Unexpected or missing assets: {actual ^ expected}")
     hashes = {name: digest(folder / name) for name in sorted(expected)}

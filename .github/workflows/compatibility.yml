@@ -1,0 +1,82 @@
+name: Household privacy and client compatibility
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [v0.5-validation]
+permissions:
+  contents: read
+env:
+  PREVIOUS: bdf6c2450c171aafeb4ecee55b2516e1c62112b0
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Test release trust and service boundaries
+        run: |
+          python3 os-builder/tests/test_trust.py
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+          sudo apt-get install -y restic
+      - name: Build both releases with their own migration trees
+        run: |
+          mkdir previous previous-bin
+          git archive "$PREVIOUS" backend android-client | tar -x -C previous
+          export CARGO_TARGET_DIR="$PWD/backend/target"
+          cargo build --locked --workspace --manifest-path previous/backend/Cargo.toml
+          cp backend/target/debug/{feather-agent,feather-daemon} previous-bin/
+          cargo build --locked --workspace --manifest-path backend/Cargo.toml
+          cargo test --locked --manifest-path backend/Cargo.toml -p feather-agent
+      - name: Test role boundaries, device recovery and real database rollback
+        run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B os-builder/tests/upgrade.py
+      - name: Test previous Android client against current server
+        run: |
+          cp os-builder/tests/UpgradeContract.kt previous/android-client/app/src/test/java/
+          python3 -B os-builder/tests/upgrade.py android
+      - name: Test current Android client
+        working-directory: android-client
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            backend
+            windows-client/src-tauri
+      - name: Test Windows clients against the new daemon
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --manifest-path backend/Cargo.toml -p feather-daemon
+          git archive --format=tar -o previous.tar $env:PREVIOUS windows-client
+          New-Item -ItemType Directory previous
+          tar -xf previous.tar -C previous
+          foreach ($client in 'windows-client','previous/windows-client') {
+            Push-Location $client
+            npm ci
+            npm run build
+            cargo test --locked --lib --manifest-path src-tauri/Cargo.toml
+            $env:FEATHER_CLIENT_TEST_DIR = (Resolve-Path src-tauri).Path
+            Pop-Location
+            python os-builder/tests/companion.py
+          }

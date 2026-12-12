@@ -48,7 +48,8 @@ pub async fn mode(state: &AppState, user_id: i64) -> Mode {
 async fn phones(state: &AppState, user_id: i64) -> ApiResult<Vec<(i64, String)>> {
     Ok(sqlx::query_as(
         "SELECT d.id, d.device_name FROM companion_devices d JOIN api_tokens t ON t.id = d.api_token_id
-         WHERE d.user_id = ? AND t.revoked = 0 AND d.platform = 'android' ORDER BY d.created_at",
+         WHERE d.user_id = ? AND t.revoked = 0 AND t.scopes != 'lost' AND d.lost_at IS NULL AND d.wiped_at IS NULL
+           AND (t.expires_at IS NULL OR t.expires_at > unixepoch()) AND d.platform = 'android' ORDER BY d.created_at",
     )
     .bind(user_id)
     .fetch_all(&state.db)

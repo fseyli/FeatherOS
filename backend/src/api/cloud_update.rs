@@ -44,7 +44,7 @@ use crate::{
 /// Maximum update archive size (150 MiB — typical Feather OS bundle is ~22–30 MiB).
 pub const MAX_UPDATE_ARCHIVE: usize = 150 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudUpdateConfig {
     /// `"github"` or `"manifest"`
@@ -70,22 +70,24 @@ impl Default for CloudUpdateConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudCheckResult {
     pub checked_at: u64,
     pub current_version: String,
     pub update_available: bool,
+    #[schema(value_type=Option<Object>)]
     pub latest: Option<CloudRelease>,
     pub message: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudUpdateOverview {
     pub current_version: String,
     pub arch: String,
     pub config: CloudUpdateConfig,
+    #[schema(value_type=Object)]
     pub host: SelfUpdateHostStatus,
     pub last_check: Option<CloudCheckResult>,
 }
@@ -95,6 +97,8 @@ fn now_unix() -> u64 {
 }
 
 /// `GET /api/v1/system/cloud-update`
+#[utoipa::path(get, path = "/api/v1/system/cloud-update", tag = "system",
+    responses((status = 200, body = CloudUpdateOverview), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn overview(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<CloudUpdateOverview>> {
     user.require_admin()?;
     let config = load_config(&state.db).await?;
@@ -159,6 +163,8 @@ pub async fn save_config(
 }
 
 /// `POST /api/v1/system/cloud-update/check`
+#[utoipa::path(post, path = "/api/v1/system/cloud-update/check", tag = "system",
+    responses((status = 200, body = CloudCheckResult), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn check_now(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -307,6 +313,8 @@ pub struct ApplyQuery {
 }
 
 /// `GET /api/v1/system/cloud-update/apply` (WebSocket → persisted SQLite Job).
+#[utoipa::path(get, path = "/api/v1/system/cloud-update/apply", tag = "system",
+    responses((status = 101, description = "WebSocket upgrade"), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn apply_update(
     user: AuthUser,
     State(state): State<AppState>,
@@ -391,6 +399,8 @@ pub async fn apply_update(
 }
 
 /// `GET /api/v1/system/cloud-update/rollback` (WebSocket → persisted SQLite Job).
+#[utoipa::path(get, path = "/api/v1/system/cloud-update/rollback", tag = "system",
+    responses((status = 101, description = "WebSocket upgrade"), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn rollback_update(
     user: AuthUser,
     State(state): State<AppState>,
@@ -616,7 +626,7 @@ async fn download_archive(
             return Err(format!("SHA-256 verification failed! Expected {exp}, got {computed}."));
         }
         let _ = tx
-            .send(RunEvent::Line { stream: "stdout", text: "Cloud SHA-256 signature matched.".into() })
+            .send(RunEvent::Line { stream: "stdout", text: "Cloud SHA-256 checksum matched.".into() })
             .await;
     }
 

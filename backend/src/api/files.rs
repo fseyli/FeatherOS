@@ -198,9 +198,11 @@ pub struct Listing {
 }
 
 /// `GET /api/files/list?path=&hidden=`
-pub async fn list(_user: AuthUser, State(state): State<AppState>, Query(query): Query<PathQuery>) -> ApiResult<Json<Listing>> {
+pub async fn list(user: AuthUser, State(state): State<AppState>, Query(query): Query<PathQuery>) -> ApiResult<Json<Listing>> {
     let root = Root::open(&state)?;
+    let access = super::access::Access::for_user(&state, &user).await?;
     let dir = root.existing(&query.path)?;
+    if dir != root.0 && !access.permits(&dir,true) { return Err(AppError::NotFound); }
     if !dir.is_dir() {
         return Err(AppError::BadRequest("not a folder".into()));
     }
@@ -211,7 +213,7 @@ pub async fn list(_user: AuthUser, State(state): State<AppState>, Query(query): 
                 rd.filter_map(Result::ok)
                     .filter(|e| {
                         let name = e.file_name().to_string_lossy().into_owned();
-                        !name.ends_with(PARTIAL_SUFFIX) && (show_hidden || !name.starts_with('.'))
+                        access.permits(&e.path(),true) && !name.ends_with(PARTIAL_SUFFIX) && (show_hidden || !name.starts_with('.'))
                     })
                     .filter_map(|e| describe(&root, &e.path()))
                     .collect()
@@ -576,7 +578,8 @@ pub(crate) fn partial_path(dir_target: &Path) -> PathBuf {
 }
 
 /// `GET /api/files/upload?path=&name=` — bytes already received, for resuming.
-pub async fn upload_status(_user: AuthUser, State(state): State<AppState>, Query(q): Query<UploadQuery>) -> ApiResult<Json<Value>> {
+pub async fn upload_status(user: AuthUser, State(state): State<AppState>, Query(q): Query<UploadQuery>) -> ApiResult<Json<Value>> {
+    user.require_admin()?;
     let target = Root::open(&state)?.child(&q.path, &q.name)?;
     let received = tokio::fs::metadata(partial_path(&target)).await.map(|m| m.len()).unwrap_or(0);
     Ok(Json(json!({ "received": received, "exists": target.exists() })))
@@ -647,12 +650,13 @@ pub struct DownloadQuery {
 /// `GET /api/files/download?path=&inline=` — supports Range requests, so
 /// browsers can seek in videos and resume downloads.
 pub async fn download(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<DownloadQuery>,
     request: Request,
 ) -> ApiResult<Response> {
     let file = Root::open(&state)?.existing(&q.path)?;
+    super::access::Access::for_user(&state, &user).await?.check(&file)?;
     serve_file(file, q.inline, request).await
 }
 
@@ -748,8 +752,9 @@ impl AsRef<std::ffi::OsStr> for OsArg<'_> {
 }
 
 /// `GET /api/files/probe?path=` — codecs and whether the browser can play it directly.
-pub async fn probe(_user: AuthUser, State(state): State<AppState>, Query(q): Query<DownloadQuery>) -> ApiResult<Json<Probe>> {
+pub async fn probe(user: AuthUser, State(state): State<AppState>, Query(q): Query<DownloadQuery>) -> ApiResult<Json<Probe>> {
     let file = Root::open(&state)?.existing(&q.path)?;
+    super::access::Access::for_user(&state, &user).await?.check(&file)?;
     Ok(Json(probe_file(&file).await?))
 }
 
@@ -764,8 +769,9 @@ pub struct StreamQuery {
 /// `GET /api/files/stream?path=&start=` — on-the-fly MP4 (H.264/AAC) for
 /// formats browsers cannot play (MKV, HEVC, DTS…). H.264 video is passed
 /// through untouched; everything else is re-encoded.
-pub async fn stream(_user: AuthUser, State(state): State<AppState>, Query(q): Query<StreamQuery>) -> ApiResult<Response> {
+pub async fn stream(user: AuthUser, State(state): State<AppState>, Query(q): Query<StreamQuery>) -> ApiResult<Response> {
     let file = Root::open(&state)?.existing(&q.path)?;
+    super::access::Access::for_user(&state, &user).await?.check(&file)?;
     transcode_file(&state, file, q.start).await
 }
 

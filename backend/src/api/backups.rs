@@ -34,7 +34,7 @@ use crate::{
 // Data models
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupDestination {
     pub id: i64,
@@ -48,7 +48,7 @@ pub struct BackupDestination {
     pub last_verify_ok: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupJob {
     pub id: i64,
@@ -69,7 +69,7 @@ pub struct BackupJob {
     pub last_duration_secs: Option<i64>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupRun {
     pub id: i64,
@@ -84,7 +84,7 @@ pub struct BackupRun {
     pub summary: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadinessFactor {
     pub id: String,
@@ -95,7 +95,7 @@ pub struct ReadinessFactor {
     pub detail: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryReadiness {
     pub score: u8,
@@ -103,7 +103,7 @@ pub struct RecoveryReadiness {
     pub factors: Vec<ReadinessFactor>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DayBucket {
     pub day_offset: i64,
@@ -111,7 +111,7 @@ pub struct DayBucket {
     pub status: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupsOverview {
     pub last_backup_at: Option<i64>,
@@ -127,6 +127,8 @@ pub struct BackupsOverview {
 // Overview & Readiness calculation
 // ---------------------------------------------------------------------------
 
+#[utoipa::path(get, path = "/api/v1/backups/overview", tag = "backups",
+    responses((status = 200, body = BackupsOverview), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn overview(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<BackupsOverview>> {
     user.require_admin()?;
 
@@ -417,7 +419,7 @@ pub async fn delete_destination(
 // Backup Jobs CRUD
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateJobBody {
     name: String,
@@ -440,6 +442,8 @@ fn default_7() -> i64 { 7 }
 fn default_4() -> i64 { 4 }
 fn default_6() -> i64 { 6 }
 
+#[utoipa::path(post, path = "/api/v1/backups/jobs", tag = "backups", request_body = CreateJobBody,
+    responses((status = 200, body = Object), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn create_job(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -522,6 +526,8 @@ pub async fn delete_job(
 // Live Job Execution: Run Backup / Verify / Restore Drill / Snapshots
 // ---------------------------------------------------------------------------
 
+#[utoipa::path(get, path = "/api/v1/backups/jobs/{id}/run", tag = "backups", params(("id" = i64, Path)),
+    responses((status = 101, description = "WebSocket upgrade"), (status = 401, description = "Unauthenticated"), (status = 403, description = "Insufficient permission")))]
 pub async fn run_job(
     user: AuthUser,
     State(state): State<AppState>,
@@ -998,7 +1004,8 @@ pub struct ExportBundleBody {
 
 async fn recovery_inventory(pool: &sqlx::SqlitePool, username: &str) -> Result<Value, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let settings: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
+    let settings: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings
+        WHERE key IN ('oobe_dismissed','speed_test','power_profile','firewall_base')")
         .fetch_all(&mut *tx).await?;
     let shares: Vec<(String, String, i64, i64)> = sqlx::query_as("SELECT name,path,smb,nfs FROM shares")
         .fetch_all(&mut *tx).await?;
@@ -1012,7 +1019,8 @@ async fn recovery_inventory(pool: &sqlx::SqlitePool, username: &str) -> Result<V
     let jobs: Vec<Job> = sqlx::query_as(
         "SELECT j.name,d.name,j.source_paths,j.app_aware,j.schedule,j.keep_daily,j.keep_weekly,j.keep_monthly,j.enabled
          FROM backup_jobs j JOIN backup_destinations d ON d.id=j.destination_id").fetch_all(&mut *tx).await?;
-    let proxy_routes: Vec<(String,String,String)> = sqlx::query_as("SELECT domain,upstream,tls FROM proxy_routes")
+    let proxy_routes: Vec<(String,String,String)> = sqlx::query_as("SELECT domain,upstream,tls FROM proxy_routes
+        WHERE instr(upstream,'@')=0 AND instr(upstream,'?')=0 AND instr(upstream,'#')=0")
         .fetch_all(&mut *tx).await?;
     let enabled: Vec<(String,bool)> = sqlx::query_as("SELECT domain,enabled FROM proxy_routes")
         .fetch_all(&mut *tx).await?;
@@ -1082,7 +1090,11 @@ mod tests {
             VALUES ('home.test','localhost:9000','internal',1);
             INSERT INTO backup_jobs(name,destination_id,source_paths) VALUES ('family',1,'[]')")
             .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO settings(key,value) VALUES('cloud_credentials','PRIVATE_FIXTURE'),('speed_test','1')")
+            .execute(&db).await.unwrap();
         let payload = recovery_inventory(&db,"owner").await.unwrap();
+        assert!(!payload.to_string().contains("PRIVATE_FIXTURE"));
+        assert_eq!(payload["settings"][0][0],"speed_test");
         assert_eq!(payload["shares"][0][1],"/DATA/photos");
         assert_eq!(payload["shareAccess"][0][2],1);
         assert_eq!(payload["proxyRoutes"][0][2],"internal");

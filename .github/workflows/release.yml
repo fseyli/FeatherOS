@@ -66,25 +66,36 @@ jobs:
           cargo test --workspace --locked
           cargo build --release --workspace --locked
           test "$(target/release/feather-daemon --version)" = "feather-daemon ${TAG#v}"
+      - name: Prepare isolated release signer
+        env:
+          SIGNING_KEY: ${{ !inputs.verify_only && secrets.FEATHER_RELEASE_KEY_B64 || '' }}
+          PUBLIC_KEY: ${{ vars.FEATHER_RELEASE_PUBLIC_KEY_B64 }}
+        run: python3 os-builder/signing.py init "$RUNNER_TEMP/signer"
       - name: Package the archive, installer scripts and manifest
         env:
           NOTES: ${{ inputs.notes }}
         run: |
+          export FEATHER_SIGNING_KEY="$RUNNER_TEMP/signer/private"
           channel=stable
           if [[ $TAG == *-beta.* ]]; then channel=beta; fi
           bash os-builder/package-update.sh --version "${TAG#v}" --channel "$channel" --arch amd64 \
             --bin-dir backend/target/release --out-dir dist-release \
             --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --notes "$NOTES"
           tar -czf dist-release/feather-install.tar.gz os-builder/{install.sh,get-feather.sh,config.example.toml,featheros.service,feather-agent.service,avahi-feather.service,funnel-guard.sh,media-extras.sh}
+          cp "$RUNNER_TEMP/signer/release.pem" dist-release/release.pem
+          python3 os-builder/signing.py inventory "$TAG" dist-release/sbom.cdx.json
+          python3 os-builder/signing.py sign "$FEATHER_SIGNING_KEY" dist-release/manifest.json
       - name: Build live-build media from the same binaries
         run: |
           docker run --rm --privileged -v "$PWD:/src" -w /src debian:trixie bash -euc '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
             apt-get install -y --no-install-recommends live-build apt-utils xorriso squashfs-tools isolinux syslinux syslinux-common syslinux-utils grub-efi-amd64-bin grub-pc-bin mtools dosfstools cpio file curl ca-certificates
-            bash os-builder/build-iso.sh --binary /src/backend/target/release/feather-daemon --out-dir /src/dist-release
+            FEATHER_RELEASE_PUBLIC_KEY=/src/dist-release/release.pem bash os-builder/build-iso.sh --binary /src/backend/target/release/feather-daemon --out-dir /src/dist-release
           '
           python3 os-builder/release.py seal "$TAG"
+          python3 os-builder/signing.py sign "$RUNNER_TEMP/signer/private" dist-release/SHA256SUMS.txt
+          python3 os-builder/signing.py verify "$RUNNER_TEMP/signer/release.pem" dist-release/{manifest.json,SHA256SUMS.txt}
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -116,9 +127,16 @@ jobs:
       - name: Install on a fresh virtual disk, reboot and restore
         env:
           METHOD: ${{ matrix.method }}
+          PUBLIC_KEY: ${{ vars.FEATHER_RELEASE_PUBLIC_KEY_B64 }}
         run: |
+          if [[ $REHEARSE == yes ]]; then
+            cp dist-release/release.pem release.pem
+          else
+            printf '%s' "$PUBLIC_KEY" | base64 -d >release.pem
+          fi
+          python3 os-builder/signing.py verify release.pem dist-release/{manifest.json,SHA256SUMS.txt}
           python3 os-builder/release.py verify "$TAG"
-          sudo apt-get update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get install -y qemu-system-x86 qemu-utils xorriso genisoimage cpio
           if [[ -e /dev/kvm ]]; then sudo chown "$USER" /dev/kvm; fi
           extra=()
@@ -222,9 +240,18 @@ jobs:
         with:
           path: dist-release
           merge-multiple: true
+      - name: Prepare isolated release signer
+        env:
+          SIGNING_KEY: ${{ !inputs.verify_only && secrets.FEATHER_RELEASE_KEY_B64 || '' }}
+          PUBLIC_KEY: ${{ vars.FEATHER_RELEASE_PUBLIC_KEY_B64 }}
+        run: python3 os-builder/signing.py init "$RUNNER_TEMP/signer"
       - name: Verify completeness and write final checksums
         run: |
+          if [[ $REHEARSE == no ]]; then cmp dist-release/release.pem "$RUNNER_TEMP/signer/release.pem"; fi
+          python3 os-builder/signing.py verify dist-release/release.pem dist-release/{manifest.json,SHA256SUMS.txt}
           python3 os-builder/release.py finalize "$TAG"
+          python3 os-builder/signing.py sign "$RUNNER_TEMP/signer/private" dist-release/SHA256SUMS.txt
+          python3 os-builder/signing.py verify "$RUNNER_TEMP/signer/release.pem" dist-release/SHA256SUMS.txt
           (cd dist-release && sha256sum -c SHA256SUMS.txt)
       - name: Publish one complete release from the tested artifacts
         if: github.ref_type == 'tag' && !inputs.verify_only

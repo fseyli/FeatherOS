@@ -21,7 +21,7 @@ BINARY=""
 MANAGE_NETWORK=0
 IMAGE_MODE=0
 WITH_TAILSCALE=1
-FEATHER_VERSION="0.4.0"
+FEATHER_VERSION="0.5.0"
 
 log()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
@@ -120,7 +120,7 @@ install_packages() {
     "linux-headers-$ARCH" zfs-dkms zfsutils-linux
     samba smbclient nfs-kernel-server
     caddy smartmontools ffmpeg libvips-tools mesa-va-drivers unzip wireguard-tools
-    restic nftables nut-client rsync python3
+    restic nftables nut-client openssl rsync python3
     avahi-daemon systemd-resolved
     util-linux iproute2 parted sudo openssh-server acl
   )

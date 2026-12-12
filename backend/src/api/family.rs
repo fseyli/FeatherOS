@@ -99,8 +99,10 @@ pub async fn mark_lost(user: AuthUser, State(state): State<AppState>, headers: H
     if user.token_id == Some(token_id) {
         return Err(AppError::BadRequest("Use another device to mark this one as lost".into()));
     }
-    sqlx::query("UPDATE api_tokens SET scopes = 'lost' WHERE id = ?").bind(token_id).execute(&state.db).await?;
-    sqlx::query("UPDATE companion_devices SET lost_at = ? WHERE id = ?").bind(db::now()).bind(id).execute(&state.db).await?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE api_tokens SET scopes = 'lost' WHERE id = ?").bind(token_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE companion_devices SET lost_at = ? WHERE id = ?").bind(db::now()).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
     db::audit(&state.db, Some(&user.username), "device.lost", Some(&name), None).await;
     device_report(user, State(state), Path(id)).await
 }
@@ -115,8 +117,10 @@ pub async fn device_status(user: AuthUser) -> ApiResult<Json<Value>> {
 /// `POST /api/v1/device/wiped` — the phone confirms; its key stops working.
 pub async fn device_wiped(user: AuthUser, State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let Some(tid) = user.token_id else { return Err(AppError::BadRequest("Only a device can confirm this".into())) };
-    sqlx::query("UPDATE companion_devices SET wiped_at = ? WHERE api_token_id = ?").bind(db::now()).bind(tid).execute(&state.db).await?;
-    sqlx::query("UPDATE api_tokens SET revoked = 1 WHERE id = ?").bind(tid).execute(&state.db).await?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE companion_devices SET wiped_at = ? WHERE api_token_id = ?").bind(db::now()).bind(tid).execute(&mut *tx).await?;
+    sqlx::query("UPDATE api_tokens SET revoked = 1 WHERE id = ?").bind(tid).execute(&mut *tx).await?;
+    tx.commit().await?;
     db::audit(&state.db, Some(&user.username), "device.wiped", None, None).await;
     Ok(Json(json!({ "ok": true })))
 }
