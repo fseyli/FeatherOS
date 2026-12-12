@@ -150,14 +150,24 @@ def checkpoint(directory,stack,restore):
         report=json.loads((saved/"checkpoint.json").read_text())
         paths=[Path(r["path"]) for r in report["records"]]
         verify_idle(paths)
-        for i,path in enumerate(paths):
-            if path.resolve(strict=True)!=path or not path.is_dir():
-                raise ValueError("data location changed")
-            fresh=Path(tempfile.mkdtemp(prefix=".feather-failed-",dir=path.parent))
-            copy(saved/str(i),fresh)
-            if schemas(fresh)!=report["records"][i]["schemas"]:
-                raise ValueError("incompatible database checkpoint")
-            exchange(fresh,path)
+        # Validate every volume before switching even one. Keep failed data
+        # after an exchange, including when the filesystem flush fails.
+        pending = []
+        try:
+            for i,path in enumerate(paths):
+                if path.resolve(strict=True)!=path or not path.is_dir():
+                    raise ValueError("data location changed")
+                fresh=Path(tempfile.mkdtemp(prefix=".feather-failed-",dir=path.parent))
+                pending.append((fresh,path))
+                copy(saved/str(i),fresh)
+                if schemas(fresh)!=report["records"][i]["schemas"]:
+                    raise ValueError("incompatible database checkpoint")
+            while pending:
+                fresh,path = pending.pop()
+                exchange(fresh,path)
+        finally:
+            for fresh,_ in pending:
+                shutil.rmtree(fresh)
         return report["images"]
 
 

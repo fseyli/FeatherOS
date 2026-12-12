@@ -674,7 +674,8 @@ async fn evacuate_once(state: &AppState) -> ApiResult<()> {
             .fetch_all(&state.db).await?;
         let mut started = Vec::new();
         let mut uncovered = Vec::new();
-        let mut plan = std::collections::BTreeMap::<i64,(u64,Vec<String>)>::new();
+        let mut plan = std::collections::BTreeMap::<i64,Vec<String>>::new();
+        let mut planned_bytes = std::collections::BTreeMap::<String,u64>::new();
         for folder in &on_disk {
             let path=root.join(folder.trim_start_matches('/'));
             let measured=path.clone();
@@ -689,11 +690,12 @@ async fn evacuate_once(state: &AppState) -> ApiResult<()> {
                 let Some(device)=mount_source(&target) else {continue};
                 let Some(dest)=disks.iter().find(|d|owns(d,&device)) else {continue};
                 if !safe_target(disk,dest) {continue}
-                let required=plan.get(id).map_or(0,|p|p.0).saturating_add(size);
+                // Two repository paths can share the same filesystem.
+                let allocated = planned_bytes.entry(device).or_default();
+                let required = allocated.saturating_add(size);
                 if feather_core::durable::reserve(&target,required).is_err() {continue}
-                let group=plan.entry(*id).or_default();
-                group.0=required;
-                group.1.push(path.to_string_lossy().into_owned());
+                *allocated = required;
+                plan.entry(*id).or_default().push(path.to_string_lossy().into_owned());
                 covered=true;
                 break;
             }
@@ -706,7 +708,7 @@ async fn evacuate_once(state: &AppState) -> ApiResult<()> {
                 sys::run_ok("zpool",["scrub","-s",pool],sys::SHORT).await?;
             }
         }
-        for (id,(_,paths)) in plan {
+        for (id,paths) in plan {
             match super::backups::evacuate(state,id,paths.clone()).await {
                 Ok(job)=>started.push(job),
                 Err(_)=>uncovered.extend(paths),

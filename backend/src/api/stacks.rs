@@ -622,6 +622,7 @@ pub async fn save(
         let prev_env = tokio::fs::read_to_string(loc.dir.join(".env")).await.unwrap_or_default();
         let _ = record_revision(&state, &name, &prev, &prev_env, "Before update", &user.username).await;
     }
+    upgrade::before_edit(&state, &loc).await?;
     write_compose(&loc, &body.compose).await?;
     if created {
         tokio::fs::create_dir_all(state.cfg.apps_data_dir.join(&name)).await.ok();
@@ -878,6 +879,7 @@ pub async fn rollback_revision(
         let prev_env = tokio::fs::read_to_string(loc.dir.join(".env")).await.unwrap_or_default();
         let _ = record_revision(&state, &name, &prev, &prev_env, &format!("Before rollback to #{rev_id}"), &user.username).await;
     }
+    upgrade::before_edit(&state, &loc).await?;
     write_compose(&loc, &target_compose).await?;
     if !target_env.is_empty() {
         feather_core::durable::replace(&loc.dir.join(".env"),target_env.as_bytes()).await?;
@@ -912,6 +914,7 @@ pub async fn set_limits(
         .map_err(AppError::BadRequest)?;
     let prev_env = tokio::fs::read_to_string(loc.dir.join(".env")).await.unwrap_or_default();
     let _ = record_revision(&state, &name, &prev, &prev_env, &format!("Before limits on {}", body.service), &user.username).await;
+    upgrade::before_edit(&state, &loc).await?;
     write_compose(&loc, &updated).await?;
     db::audit(&state.db, Some(&user.username), "stack.limits_updated", Some(&format!("{name}/{}", body.service)), None).await;
     Ok(Json(serde_json::json!({ "ok": true, "compose": updated })))
@@ -958,6 +961,7 @@ pub async fn pin_digests(
     if count > 0 {
         let prev_env = tokio::fs::read_to_string(loc.dir.join(".env")).await.unwrap_or_default();
         let _ = record_revision(&state, &name, &prev, &prev_env, "Before digest pinning", &user.username).await;
+        upgrade::before_edit(&state, &loc).await?;
         write_compose(&loc, &updated).await?;
         db::audit(&state.db, Some(&user.username), "stack.digests_pinned", Some(&format!("{name} ({count})")), None).await;
     }

@@ -1,6 +1,7 @@
 """Windows loopback tests, including a process restart with a partial 2 GiB file."""
 import contextlib
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -17,6 +18,21 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1024 ** 2
+
+
+class LoopbackConnection(http.client.HTTPConnection):
+    # urllib defaults to Connection: close. On Windows a simultaneous close
+    # can reset a completed POST before the caller receives its response.
+    # Let the test client close after reading, without replaying the request.
+    def putheader(self, name, *values):
+        if name.lower() == "connection":
+            values = ("keep-alive",)
+        super().putheader(name, *values)
+
+
+class LoopbackHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(LoopbackConnection, request)
 
 
 def sha(path):
@@ -48,8 +64,8 @@ def test(tmp):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
-    urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    urllib.request.install_opener(urllib.request.build_opener(LoopbackHandler(), urllib.request.ProxyHandler({})))
+    client = urllib.request.build_opener(LoopbackHandler(), urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
     def api(path, body=None):
         request = urllib.request.Request(base + "/api/v1/" + path,

@@ -37,6 +37,15 @@ pub(super) async fn remember(state: &AppState, loc: &StackLocation) -> io::Resul
     .await
 }
 
+/// Capture a pre-v0.4 installation before its first edit. Further edits
+/// must not overwrite the last deployed revision.
+pub(super) async fn before_edit(state: &AppState, loc: &StackLocation) -> io::Result<()> {
+    if loc.file.try_exists()? && !directory(state, loc).join("deployed.json").try_exists()? {
+        remember(state, loc).await?;
+    }
+    Ok(())
+}
+
 async fn checkpoint(
     loc: &StackLocation,
     restore: bool,
@@ -96,9 +105,7 @@ async fn update(
     let dir = directory(state, loc);
     fs::create_dir_all(&dir).await?;
     let current = dir.join("deployed.json");
-    if !current.try_exists()? {
-        remember(state, loc).await?;
-    }
+    before_edit(state, loc).await?;
     let raw = fs::read(current).await?;
     let previous: Revision = serde_json::from_slice(&raw)?;
     durable::replace(&dir.join("previous.json"), &raw).await?;

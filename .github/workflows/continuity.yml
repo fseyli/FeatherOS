@@ -14,7 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y restic rsync python3-websocket libfaketime
+      - name: Install test dependencies from Ubuntu
+        run: |
+          sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${sources[@]}" update
+          sudo apt-get "${sources[@]}" install -y restic rsync python3-websocket libfaketime
       - run: cargo build --locked --manifest-path backend/Cargo.toml --workspace
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
