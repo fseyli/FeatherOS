@@ -89,6 +89,8 @@ pub enum Op {
         kind: String,
         target: String,
         sources: Vec<String>,
+        #[serde(default)]
+        app_aware: bool,
         keep_daily: u32,
         keep_weekly: u32,
         keep_monthly: u32,
@@ -105,6 +107,8 @@ pub enum Op {
         snapshot_id: String,
         target_dir: String,
         is_drill: bool,
+        #[serde(default)]
+        cursor: u64,
     },
     /// Probe live RAPL CPU package power, battery power, and NUT UPS status (M6).
     PowerSensorsProbe,

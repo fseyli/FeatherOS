@@ -141,6 +141,9 @@ pub async fn init_repo(
     password: &str,
 ) -> Result<String, CoreError> {
     validate_target(kind, target)?;
+    if kind == "usb" && cfg!(target_os = "linux") {
+        recover(state_dir, key_id, kind, target, serde_json::json!({"op":"mount","kind":kind})).await?;
+    }
     let kf = save_keyfile(state_dir, key_id, password).await?;
 
     if cfg!(not(target_os = "linux")) {
@@ -157,46 +160,34 @@ pub async fn init_repo(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_backup_stream(
-    state_dir: &Path,
-    key_id: &str,
-    kind: &str,
-    target: &str,
-    sources: &[String],
-    keep_daily: u32,
-    keep_weekly: u32,
-    keep_monthly: u32,
-    tx: &mpsc::Sender<Event>,
-) -> Result<i32, CoreError> {
+/// Use the system Python already shipped on all installation paths. The
+/// program is compiled into the agent. No commands or script paths come
+/// from the daemon, and repository secrets stay out of argv and reports.
+pub async fn recover(
+    state_dir: &Path, key_id: &str, kind: &str, target: &str, job: Value,
+) -> Result<Value, CoreError> {
+    use tokio::io::AsyncWriteExt;
     validate_target(kind, target)?;
-    validate_source_paths(sources)?;
-    let kf = keyfile_path(state_dir, key_id)?;
-    if !kf.exists() {
-        return Err(CoreError::bad("encryption keyfile for this destination was not found"));
+    let key = keyfile_path(state_dir, key_id)?;
+    if !cfg!(target_os = "linux") {
+        return Err(CoreError::unavailable("recovery requires Linux"));
     }
-    if cfg!(not(target_os = "linux")) {
-        return Err(CoreError::unavailable("restic backup execution requires Linux with `restic` installed"));
+    let mut child = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", include_str!("recovery.py")])
+        .env("RESTIC_REPOSITORY", target)
+        .env("RESTIC_PASSWORD_FILE", key)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .kill_on_drop(true).spawn().map_err(|e| CoreError::internal(e.to_string()))?;
+    child.stdin.take().unwrap().write_all(job.to_string().as_bytes()).await
+        .map_err(|e| CoreError::internal(e.to_string()))?;
+    let output = child.wait_with_output().await.map_err(|e| CoreError::internal(e.to_string()))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        let message = error.lines().last().filter(|s| s.starts_with("Recovery operation failed: "))
+            .unwrap_or("Recovery process failed");
+        return Err(CoreError::internal(message));
     }
-
-    let mut args: Vec<String> = vec!["backup".into(), "--verbose".into()];
-    args.extend(sources.iter().cloned());
-    let code = stream_restic(target, &kf, &args, tx).await?;
-    if code != 0 || (keep_daily, keep_weekly, keep_monthly) == (0, 0, 0) {
-        return Ok(code);
-    }
-
-    let forget_args = vec![
-        "forget".into(),
-        "--prune".into(),
-        "--keep-daily".into(),
-        keep_daily.clamp(1, 365).to_string(),
-        "--keep-weekly".into(),
-        keep_weekly.clamp(0, 104).to_string(),
-        "--keep-monthly".into(),
-        keep_monthly.clamp(0, 120).to_string(),
-    ];
-    stream_restic(target, &kf, &forget_args, tx).await
+    serde_json::from_slice(&output.stdout).map_err(|_| CoreError::internal("invalid recovery evidence"))
 }
 
 pub async fn verify_repo_stream(
@@ -228,14 +219,11 @@ pub async fn restore_snapshot_stream(
     target: &str,
     snapshot_id: &str,
     target_dir: &str,
-    is_drill: bool,
     tx: &mpsc::Sender<Event>,
 ) -> Result<i32, CoreError> {
     validate_target(kind, target)?;
     validate_snapshot_id(snapshot_id)?;
-    if !is_drill {
-        validate_source_paths(&[target_dir.to_owned()])?;
-    }
+    validate_source_paths(&[target_dir.to_owned()])?;
     let kf = keyfile_path(state_dir, key_id)?;
     if !kf.exists() {
         return Err(CoreError::bad("encryption keyfile for this destination was not found"));
@@ -244,20 +232,9 @@ pub async fn restore_snapshot_stream(
         return Err(CoreError::unavailable("restic restore requires Linux with `restic` installed"));
     }
 
-    let dest = if is_drill {
-        let out = crate::exec::run("mktemp", &["-d".into(),"/tmp/feather-restore-XXXXXXXX".into()],None,Duration::from_secs(5)).await?;
-        if out.code != 0 { return Err(CoreError::internal("could not create private restore directory")); }
-        out.stdout.trim().to_owned()
-    } else {
-        create_restore_target(target_dir).await?
-    };
-
-    let args = vec!["restore".into(), snapshot_id.into(), "--target".into(), dest.clone(), "--verify".into()];
-    let result = stream_restic(target, &kf, &args, tx).await;
-    if is_drill {
-        let _ = tokio::fs::remove_dir_all(&dest).await;
-    }
-    result
+    let dest = create_restore_target(target_dir).await?;
+    let args = vec!["restore".into(), snapshot_id.into(), "--target".into(), dest, "--verify".into()];
+    stream_restic(target, &kf, &args, tx).await
 }
 
 async fn create_restore_target(target: &str) -> Result<String, CoreError> {

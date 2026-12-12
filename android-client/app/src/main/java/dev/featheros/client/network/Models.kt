@@ -140,6 +140,7 @@ data class SyncCheckResponse(
     val checkedCount: Int = 0,
     val upToDateCount: Int = 0,
     val missingOrModified: List<String> = emptyList(),
+    val repairable: List<String>? = null,
     /** Same size on the server but a different time: send the SHA-256 for these. */
     val needHash: List<String>? = null,
     /** Bytes the server already holds for partly uploaded files. */

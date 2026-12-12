@@ -261,14 +261,20 @@ class FeatherApiClient(
                 if (filled < want) error("The file got shorter while backing up")
                 digest.update(buf, 0, filled)
                 val last = offset + filled >= size
-                val sha = if (last) "&sha256=" + digest.digest().joinToString("") { "%02x".format(it) } else ""
+                if (last && input.read() != -1) error("Source grew during backup")
+                val hash = if (last) digest.digest().joinToString("") { "%02x".format(it) } else ""
+                val sha = if (last) "&sha256=$hash" else ""
                 val req = Request.Builder()
                     .url("$base&offset=$offset&total=$size&mtime=$mtime$sha")
                     .header("Authorization", "Bearer $token")
                     .put(buf.toRequestBody(OCTET_MEDIA, 0, filled))
                     .build()
-                val code = http.newCall(req).execute().use { it.code }
-                if (code !in 200..299) return code
+                http.newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) return response.code
+                    val receipt = gson.fromJson(response.body?.string(), com.google.gson.JsonObject::class.java)
+                    check(receipt["received"].asLong == offset + filled && receipt["done"].asBoolean == last)
+                    if (last) check(receipt["sha256"].asString == hash)
+                }
                 offset += filled
                 onBytes(offset)
             }

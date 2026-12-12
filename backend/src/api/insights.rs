@@ -286,6 +286,31 @@ pub async fn set_mark(user: AuthUser, State(state): State<AppState>, Json(m): Js
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn independent_copies(path: &Path, rows: &[(String,bool,String)]) -> (usize,bool) {
+    use std::collections::HashSet;
+    let mut repositories = HashSet::new();
+    let mut used = HashSet::new();
+    let mut copies = 1;
+    let mut offsite = false;
+    for (id,off,raw) in rows {
+        let Ok(e) = serde_json::from_str::<Value>(raw) else {continue};
+        let Some(source) = e["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .filter(|root| path.starts_with(root)).max_by_key(|root| root.len()) else { continue };
+        if id.is_empty() || !repositories.insert(id) {continue}
+        offsite |= off;
+        let Some(src) = e["sourceDisks"][source].as_array() else {continue};
+        let Some(dst) = e["disks"].as_array() else {continue};
+        // A remote address/flag alone cannot establish independent physical media.
+        let disks: Vec<_> = dst.iter().filter_map(Value::as_str).collect();
+        if src.is_empty() || disks.is_empty() || disks.len()!=dst.len()
+            || src.iter().any(|d| d.as_str().is_none_or(|name| disks.contains(&name)))
+            || disks.iter().any(|d| used.contains(*d)) { continue }
+        used.extend(disks.into_iter().map(str::to_owned));
+        copies += 1;
+    }
+    (copies,offsite)
+}
+
 /// `GET /api/insights/protection` — how well the irreplaceable folders are kept:
 /// copies (the original plus each backup destination that covered it with a
 /// successful run in the last 8 days) and whether one of them is off-site.
@@ -298,13 +323,12 @@ pub async fn protection(_user: AuthUser, State(state): State<AppState>) -> ApiRe
         tokio::task::spawn_blocking(move || measured_folders(&r)).await.unwrap_or_default()
     };
     let latest: Option<i64> = sqlx::query_scalar("SELECT MAX(day) FROM folder_sizes").fetch_one(&state.db).await?;
-    let jobs: Vec<(String, i64, Option<i64>, String)> = sqlx::query_as(
-        "SELECT j.source_paths, d.offsite, j.last_run_at, j.last_status FROM backup_jobs j
-         JOIN backup_destinations d ON d.id = j.destination_id WHERE j.enabled = 1",
-    )
-    .fetch_all(&state.db)
-    .await?;
-    let fresh = db::now() - 8 * 86_400;
+    let evidence: Vec<(String, bool, String)> = sqlx::query_as(
+        "SELECT r.repository_id, d.offsite, r.evidence FROM backup_runs r
+         JOIN backup_destinations d ON d.id=r.destination_id WHERE r.kind='backup'
+         AND r.status='success' AND r.retained=1 AND r.snapshot_id IS NOT NULL
+         AND r.finished_at BETWEEN ? AND ? ORDER BY r.finished_at DESC")
+        .bind(db::now()-8*86400).bind(db::now()).fetch_all(&state.db).await?;
     let mut out = Vec::new();
     for folder in folders {
         let class = classify(&folder, &gallery, &marks);
@@ -312,17 +336,7 @@ pub async fn protection(_user: AuthUser, State(state): State<AppState>) -> ApiRe
             continue;
         }
         let abs = root.join(folder.trim_start_matches('/'));
-        let (mut copies, mut offsite) = (1, false);
-        for (sources, off, last_run, status) in &jobs {
-            let covered = serde_json::from_str::<Vec<String>>(sources)
-                .unwrap_or_default()
-                .iter()
-                .any(|s| abs.starts_with(s.trim_end_matches('/')) || Path::new(s) == abs);
-            if covered && last_run.unwrap_or(0) >= fresh && status == "success" {
-                copies += 1;
-                offsite |= *off == 1;
-            }
-        }
+        let (copies, offsite) = independent_copies(&abs, &evidence);
         let bytes: Option<i64> = match latest {
             Some(d) => sqlx::query_scalar("SELECT bytes FROM folder_sizes WHERE day = ? AND folder = ?")
                 .bind(d)
@@ -340,6 +354,17 @@ pub async fn protection(_user: AuthUser, State(state): State<AppState>) -> ApiRe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn same_disk_unknown_and_duplicate_repositories_add_no_copies() {
+        let row = |id: &str, dst: &[&str]| (id.to_string(),false,serde_json::json!({
+            "paths":["/DATA/Photos"], "sourceDisks":{"/DATA/Photos":["a"]},"disks":dst
+        }).to_string());
+        let rows = vec![row("one",&["b"]),row("one",&["c"]),row("two",&["b"]),
+                        row("three",&["a"]),row("other",&[]),row("four",&["d"])];
+        assert_eq!(super::independent_copies(std::path::Path::new("/DATA/Photos/Family"),&rows),(3,false));
+        assert_eq!(super::independent_copies(std::path::Path::new("/DATA/Photos2"),&rows),(1,false));
+    }
+
     use super::*;
 
     #[test]

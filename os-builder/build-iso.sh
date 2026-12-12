@@ -15,7 +15,7 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="0.2.0"
+VERSION="0.3.0"
 ARCH="amd64"
 BINARY=""
 WORK_DIR="$SCRIPT_DIR/build"

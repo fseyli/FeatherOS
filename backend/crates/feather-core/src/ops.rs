@@ -180,20 +180,12 @@ async fn dispatch(op: Op, ctx: &Context, tx: &mpsc::Sender<Event>) -> Result<Eve
             let msg = backup::init_repo(&ctx.state_dir, &key_id, &kind, &target, &password).await?;
             Ok(Event::Value { value: json!({ "message": msg }) })
         }
-        Op::BackupRun { key_id, kind, target, sources, keep_daily, keep_weekly, keep_monthly } => {
-            let code = backup::run_backup_stream(
-                &ctx.state_dir,
-                &key_id,
-                &kind,
-                &target,
-                &sources,
-                keep_daily,
-                keep_weekly,
-                keep_monthly,
-                tx,
-            )
-            .await?;
-            Ok(Event::Exit { code })
+        Op::BackupRun { key_id, kind, target, sources, app_aware, keep_daily, keep_weekly, keep_monthly } => {
+            backup::validate_source_paths(&sources)?;
+            let job = json!({"op":"backup", "kind":kind, "sources":sources, "app":app_aware,
+                "keep":[keep_daily.min(365),keep_weekly.min(104),keep_monthly.min(120)]});
+            let value = backup::recover(&ctx.state_dir, &key_id, &kind, &target, job).await?;
+            Ok(Event::Value { value })
         }
         Op::BackupVerify { key_id, kind, target, subset_percent } => {
             let code = backup::verify_repo_stream(&ctx.state_dir, &key_id, &kind, &target, subset_percent, tx).await?;
@@ -204,7 +196,14 @@ async fn dispatch(op: Op, ctx: &Context, tx: &mpsc::Sender<Event>) -> Result<Eve
             let value = serde_json::to_value(snaps).map_err(|e| CoreError::internal(e.to_string()))?;
             Ok(Event::Value { value })
         }
-        Op::BackupRestore { key_id, kind, target, snapshot_id, target_dir, is_drill } => {
+        Op::BackupRestore { key_id, kind, target, snapshot_id, target_dir, is_drill, cursor } => {
+            if is_drill {
+                backup::validate_snapshot_id(&snapshot_id)?;
+                if snapshot_id == "latest" { return Err(CoreError::bad("drill needs an exact snapshot")); }
+                let job = json!({"op":"drill", "kind":kind, "snapshot":snapshot_id, "cursor":cursor});
+                let value = backup::recover(&ctx.state_dir, &key_id, &kind, &target, job).await?;
+                return Ok(Event::Value { value });
+            }
             let code = backup::restore_snapshot_stream(
                 &ctx.state_dir,
                 &key_id,
@@ -212,7 +211,6 @@ async fn dispatch(op: Op, ctx: &Context, tx: &mpsc::Sender<Event>) -> Result<Eve
                 &target,
                 &snapshot_id,
                 &target_dir,
-                is_drill,
                 tx,
             )
             .await?;

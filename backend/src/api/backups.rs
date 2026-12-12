@@ -194,8 +194,9 @@ pub async fn overview(State(state): State<AppState>, user: AuthUser) -> ApiResul
             .and_then(|(v,)| v.parse().ok());
 
     let now = db::now();
-    let readiness = compute_readiness(&destinations, &jobs, &recent_runs, bundle_exported_at, now);
-    let daily_history = build_30_day_history(&recent_runs, now);
+    let window = protection_window(&state.db, now).await?;
+    let readiness = compute_readiness(&destinations, &jobs, &window, bundle_exported_at, now);
+    let daily_history = build_30_day_history(&window, now);
 
     let (last_backup_at,last_verified_restore_at) = protection_times(&state.db).await?;
     Ok(Json(BackupsOverview {
@@ -206,6 +207,14 @@ pub async fn overview(State(state): State<AppState>, user: AuthUser) -> ApiResul
         recent_runs,
         daily_history,
     }))
+}
+
+async fn protection_window(pool: &sqlx::SqlitePool, now: i64) -> Result<Vec<BackupRun>, sqlx::Error> {
+    sqlx::query_as("SELECT id, job_id, destination_id, kind, status, started_at, finished_at,
+        bytes_processed, snapshot_id, NULL AS summary FROM backup_runs
+        WHERE (kind='backup' AND (started_at >= ? OR finished_at >= ?))
+           OR (kind='drill' AND finished_at >= ? AND verified_paths IS NOT NULL)")
+        .bind(now - 30*86400).bind(now - 7*86400).bind(now - 35*86400).fetch_all(pool).await
 }
 
 pub(crate) async fn protection_times(pool:&sqlx::SqlitePool) -> Result<(Option<i64>,Option<i64>),sqlx::Error> {
@@ -222,16 +231,16 @@ fn compute_readiness(
     now: i64,
 ) -> RecoveryReadiness {
     let has_job = jobs.iter().any(|j| j.enabled);
-    let fresh_backup = jobs
-        .iter()
-        .any(|j| j.last_status == "success" && j.last_run_at.is_some_and(|t| now - t < 7 * 86_400));
-    let has_offsite = dests.iter().any(|d| d.offsite);
+    let fresh = |r: &BackupRun| r.kind == "backup" && r.status == "success" && r.snapshot_id.is_some()
+        && r.finished_at.is_some_and(|t| (0..7 * 86_400).contains(&(now - t)));
+    let fresh_backup = runs.iter().any(fresh);
+    let has_offsite = runs.iter().filter(|r| fresh(r)).any(|r| dests.iter().any(|d| d.offsite && Some(d.id) == r.destination_id));
     let verified = dests
         .iter()
         .any(|d| d.last_verify_ok == Some(true) && d.last_verified_at.is_some_and(|t| now - t < 35 * 86_400));
     let drill_ok = runs
         .iter()
-        .any(|r| r.kind == "drill" && r.status == "success" && r.snapshot_id.is_some() && now - r.started_at < 35 * 86_400);
+        .any(|r| r.kind == "drill" && r.status == "success" && r.snapshot_id.is_some() && r.finished_at.is_some_and(|t| (0..35 * 86_400).contains(&(now-t))));
     let has_bundle = bundle_exported_at.is_some();
 
     let factors = vec![
@@ -532,16 +541,16 @@ pub async fn run_job(
 }
 
 pub(crate) async fn start_backup(state: &AppState, job_id: i64, username: &str, scheduled: bool) -> ApiResult<String> {
-    type Row = (String, i64, String, String, String, String, i64, i64, i64);
+    type Row = (String, i64, String, String, String, String, i64, i64, i64, bool);
     let row: Option<Row> = sqlx::query_as(
         "SELECT j.name, j.destination_id, d.key_id, d.kind, d.target, j.source_paths,
-                j.keep_daily, j.keep_weekly, j.keep_monthly
+                j.keep_daily, j.keep_weekly, j.keep_monthly, j.app_aware
          FROM backup_jobs j JOIN backup_destinations d ON d.id = j.destination_id WHERE j.id = ?",
     )
     .bind(job_id)
     .fetch_optional(&state.db)
     .await?;
-    let Some((job_name, dest_id, key_id, kind, target, paths_json, kd, kw, km)) = row else {
+    let Some((job_name, dest_id, key_id, kind, target, paths_json, kd, kw, km, app_aware)) = row else {
         return Err(AppError::NotFound);
     };
     let guard = state.lock_stack(&format!("__backup_dest_{dest_id}"))?;
@@ -560,6 +569,7 @@ pub(crate) async fn start_backup(state: &AppState, job_id: i64, username: &str, 
         kind,
         target,
         sources,
+        app_aware,
         keep_daily: kd as u32,
         keep_weekly: kw as u32,
         keep_monthly: km as u32,
@@ -600,6 +610,39 @@ pub async fn verify_destination(
     ))
 }
 
+async fn claim_drill(pool: &sqlx::SqlitePool, id: i64, now: i64) -> Result<Option<i64>, sqlx::Error> {
+    // On failure retry at most daily. Successful drills reset the monthly interval.
+    sqlx::query_scalar("UPDATE backup_destinations SET drill_claimed_at=?, drill_cursor=drill_cursor+1
+        WHERE id=? AND COALESCE(drill_claimed_at,0)<=?-86400
+        AND NOT EXISTS(SELECT 1 FROM backup_runs WHERE destination_id=? AND kind='drill'
+          AND status='success' AND verified_paths IS NOT NULL AND finished_at > ?-2592000)
+        RETURNING drill_cursor-1")
+        .bind(now).bind(id).bind(now).bind(id).bind(now).fetch_optional(pool).await
+}
+
+pub(crate) async fn schedule_drills(state: &AppState, now: i64) -> Result<(), sqlx::Error> {
+    type Candidate = (i64,String,String,String,String,String);
+    let rows: Vec<Candidate> = sqlx::query_as("SELECT d.id,d.name,d.key_id,d.kind,d.target,r.snapshot_id
+        FROM backup_destinations d JOIN backup_runs r ON r.id=(
+            SELECT id FROM backup_runs WHERE destination_id=d.id AND kind='backup' AND retained=1
+              AND status='success' AND snapshot_id IS NOT NULL ORDER BY finished_at DESC,id DESC LIMIT 1)
+        WHERE COALESCE(d.drill_claimed_at,0)<=?-86400 ORDER BY d.drill_claimed_at")
+        .bind(now).fetch_all(&state.db).await?;
+    for (id,name,key_id,kind,target,snapshot_id) in rows {
+        let Ok(guard) = state.lock_stack(&format!("__backup_dest_{id}")) else { continue };
+        let Some(cursor) = claim_drill(&state.db,id,now).await? else { continue };
+        let op = Op::BackupRestore { key_id,kind,target,snapshot_id,target_dir:String::new(),
+            is_drill:true,cursor:cursor as u64 };
+        let events = run_agent_backup(state.clone(),op,None,Some(id),"drill",guard);
+        if let Err(err) = state.jobs.start("backup.drill",&format!("Restore drill: {name}"),
+            None,Some("scheduler"),events).await {
+            tracing::warn!(%err,"could not record scheduled restore drill");
+        }
+        break;
+    }
+    Ok(())
+}
+
 pub async fn drill_destination(
     user: AuthUser,
     State(state): State<AppState>,
@@ -624,6 +667,7 @@ pub async fn drill_destination(
         snapshot_id: "latest".into(),
         target_dir: String::new(),
         is_drill: true,
+        cursor: 0,
     };
     Ok(stream_backup_op(
         upgrade,
@@ -690,6 +734,7 @@ pub async fn restore_snapshot(
         snapshot_id: q.snapshot,
         target_dir: q.target,
         is_drill: false,
+        cursor: 0,
     };
     Ok(stream_backup_op(
         upgrade,
@@ -770,12 +815,12 @@ fn run_agent_backup(
         let mut exit_code = -1;
         let mut err_summary: Option<String> = None;
 
-        let mut verified_paths = None;
-        let mut snapshot = None;
+        let mut evidence = Value::Null;
         let mut op = op;
         let result = async {
             let agent = sys::agent()?;
-            if let Op::BackupRestore { ref key_id, ref kind, ref target, ref mut snapshot_id, is_drill:true, .. } = op {
+            if let Op::BackupRestore { ref key_id, ref kind, ref target, ref mut snapshot_id, is_drill:true, .. } = op
+                && snapshot_id == "latest" {
                 let listing = agent.action(Op::BackupSnapshots {key_id:key_id.clone(),kind:kind.clone(),target:target.clone()}).await?;
                 let snapshots: Vec<feather_core::backup::ResticSnapshot> = serde_json::from_value(listing)
                     .map_err(|e| AppError::Internal(e.into()))?;
@@ -784,8 +829,6 @@ fn run_agent_backup(
                     .max_by_key(|s| time::OffsetDateTime::parse(&s.time, &time::format_description::well_known::Rfc3339).ok())
                     .ok_or_else(|| AppError::BadRequest("No local-host snapshot available to drill".into()))?;
                 snapshot_id.clone_from(&latest.id);
-                snapshot = Some(latest.id);
-                verified_paths = Some(serde_json::to_string(&latest.paths).map_err(|e| AppError::Internal(e.into()))?);
             }
             Ok::<_, AppError>(agent.call(op).await?)
         }.await;
@@ -797,6 +840,7 @@ fn run_agent_backup(
                             let stream = if stream == "stderr" { "stderr" } else { "stdout" };
                             let _ = tx.send(RunEvent::Line { stream, text }).await;
                         }
+                        Event::Value { value } => { evidence = value; exit_code = 0; break; }
                         Event::Exit { code } => { exit_code = code; break; }
                         Event::Error { error } => { err_summary = Some(error.message); break; }
                         _ => {}
@@ -806,6 +850,17 @@ fn run_agent_backup(
             Err(err) => err_summary = Some(err.to_string()),
         }
 
+        let retained = evidence.get_mut("retained").map(Value::take).unwrap_or_default();
+        let snapshot = evidence["snapshot"].as_str();
+        let repository = evidence["repository"].as_str();
+        let bytes = evidence["bytes"].as_i64();
+        if matches!(run_kind, "backup" | "drill") && exit_code == 0 &&
+            (snapshot.is_none() || repository.is_none() || evidence["paths"].as_array().is_none_or(Vec::is_empty)
+                || (run_kind == "backup" && !retained.is_array())
+                || (run_kind == "drill" && !evidence["sha256"].is_string())) {
+            exit_code = -1;
+            err_summary = Some("Missing snapshot evidence".into());
+        }
         let finished_at = db::now();
         let ok = exit_code == 0 && err_summary.is_none();
         let status = if ok { "success" } else { "failed" };
@@ -813,12 +868,20 @@ fn run_agent_backup(
 
         let saved = async {
             let mut db = state.db.begin().await?;
-            sqlx::query("UPDATE backup_runs SET status=?, finished_at=?, summary=?, snapshot_id=?, verified_paths=? WHERE id=?")
+            if ok && run_kind == "backup" {
+                sqlx::query("UPDATE backup_runs SET retained=0 WHERE repository_id=? AND retained=1
+                    AND snapshot_id NOT IN (SELECT value FROM json_each(?))")
+                    .bind(repository).bind(retained.to_string()).execute(&mut *db).await?;
+            }
+            sqlx::query("UPDATE backup_runs SET status=?, finished_at=?, summary=?, snapshot_id=?, verified_paths=?,
+                         repository_id=?, evidence=?, retained=?, bytes_processed=? WHERE id=?")
                 .bind(status).bind(finished_at).bind(&summary).bind(snapshot)
-                .bind(if ok { verified_paths } else { None }).bind(run_id).execute(&mut *db).await?;
+                .bind((ok && run_kind=="drill").then(|| evidence["paths"].to_string()))
+                .bind(repository).bind((ok && !evidence.is_null()).then(|| evidence.to_string()))
+                .bind(ok && run_kind=="backup").bind(bytes).bind(run_id).execute(&mut *db).await?;
             if let Some(job_id) = job_id {
-                sqlx::query("UPDATE backup_jobs SET last_run_at=?, last_status=?, last_summary=?, last_duration_secs=? WHERE id=?")
-                    .bind(finished_at).bind(status).bind(&summary).bind(finished_at-started_at)
+                sqlx::query("UPDATE backup_jobs SET last_run_at=?, last_status=?, last_summary=?, last_duration_secs=?, last_bytes=? WHERE id=?")
+                    .bind(finished_at).bind(status).bind(&summary).bind(finished_at-started_at).bind(bytes)
                     .bind(job_id).execute(&mut *db).await?;
             }
             if run_kind == "verify" && let Some(dest_id) = dest_id {
@@ -910,6 +973,32 @@ pub struct ExportBundleBody {
     passphrase: String,
 }
 
+async fn recovery_inventory(pool: &sqlx::SqlitePool, username: &str) -> Result<Value, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let settings: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
+        .fetch_all(&mut *tx).await?;
+    let shares: Vec<(String, String, i64, i64)> = sqlx::query_as("SELECT name,path,smb,nfs FROM shares")
+        .fetch_all(&mut *tx).await?;
+    let access: Vec<(String,String,i64,i64,String,String)> = sqlx::query_as(
+        "SELECT name,comment,read_only,guest,smb_users,nfs_clients FROM shares").fetch_all(&mut *tx).await?;
+    let destinations: Vec<(String,String,String,i64)> = sqlx::query_as(
+        "SELECT name,kind,target,offsite FROM backup_destinations").fetch_all(&mut *tx).await?;
+    let keys: Vec<(String,String)> = sqlx::query_as("SELECT name,key_id FROM backup_destinations")
+        .fetch_all(&mut *tx).await?;
+    type Job = (String,String,String,bool,String,i64,i64,i64,bool);
+    let jobs: Vec<Job> = sqlx::query_as(
+        "SELECT j.name,d.name,j.source_paths,j.app_aware,j.schedule,j.keep_daily,j.keep_weekly,j.keep_monthly,j.enabled
+         FROM backup_jobs j JOIN backup_destinations d ON d.id=j.destination_id").fetch_all(&mut *tx).await?;
+    let proxy_routes: Vec<(String,String,String)> = sqlx::query_as("SELECT domain,upstream,tls FROM proxy_routes")
+        .fetch_all(&mut *tx).await?;
+    let enabled: Vec<(String,bool)> = sqlx::query_as("SELECT domain,enabled FROM proxy_routes")
+        .fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(json!({"featherVersion":env!("CARGO_PKG_VERSION"),"exportedAt":db::now(),"exportedBy":username,
+        "settings":settings,"shares":shares,"shareAccess":access,"backupDestinations":destinations,
+        "repositoryKeys":keys,"backupJobs":jobs,"proxyRoutes":proxy_routes,"proxyEnabled":enabled}))
+}
+
 pub async fn export_recovery_bundle(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -917,35 +1006,7 @@ pub async fn export_recovery_bundle(
     Json(body): Json<ExportBundleBody>,
 ) -> ApiResult<Response> {
     user.require_admin()?;
-    let settings: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
-        .fetch_all(&state.db)
-        .await?;
-    let shares: Vec<(String, String, i64, i64)> =
-        sqlx::query_as("SELECT name, path, smb_enabled, nfs_enabled FROM shares")
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
-    let destinations: Vec<(String, String, String, i64)> =
-        sqlx::query_as("SELECT name, kind, target, offsite FROM backup_destinations")
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
-    let proxy_routes: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT domain, upstream, tls_mode FROM proxy_routes")
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
-
-    let payload = json!({
-        "featherVersion": env!("CARGO_PKG_VERSION"),
-        "exportedAt": db::now(),
-        "exportedBy": user.username,
-        "settings": settings,
-        "shares": shares,
-        "backupDestinations": destinations,
-        "proxyRoutes": proxy_routes,
-    });
-
+    let payload = recovery_inventory(&state.db, &user.username).await?;
     let encrypted = encrypt_recovery_bundle(&payload, &body.passphrase).map_err(AppError::BadRequest)?;
     let json_text = serde_json::to_string_pretty(&encrypted).map_err(|e| AppError::Internal(e.into()))?;
 
@@ -984,6 +1045,44 @@ pub async fn inspect_recovery_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn monthly_claim_and_full_history_survive_busy_days() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        sqlx::raw_sql("INSERT INTO backup_destinations(name,kind,target,key_id,created_at)
+            VALUES ('home','local','/DATA/repo','dest_key',1);
+            INSERT INTO shares(name,path,read_only,smb_users,created_at)
+            VALUES ('photos','/DATA/photos',1,'[]',1);
+            INSERT INTO proxy_routes(domain,upstream,tls,created_at)
+            VALUES ('home.test','localhost:9000','internal',1);
+            INSERT INTO backup_jobs(name,destination_id,source_paths) VALUES ('family',1,'[]')")
+            .execute(&db).await.unwrap();
+        let payload = recovery_inventory(&db,"owner").await.unwrap();
+        assert_eq!(payload["shares"][0][1],"/DATA/photos");
+        assert_eq!(payload["shareAccess"][0][2],1);
+        assert_eq!(payload["proxyRoutes"][0][2],"internal");
+        assert_eq!(payload["repositoryKeys"][0][1],"dest_key");
+        assert_eq!(payload["backupJobs"][0][1],"home");
+        let now = 100*86400;
+        let (first,second) = tokio::join!(claim_drill(&db,1,now),claim_drill(&db,1,now));
+        assert_eq!([first.unwrap(),second.unwrap()].into_iter().flatten().collect::<Vec<_>>(),[0]);
+        sqlx::raw_sql("INSERT INTO backup_runs(destination_id,kind,status,started_at,finished_at,snapshot_id,verified_paths)
+            VALUES (1,'drill','success',8640000,8640000,'abc','[1]');
+            INSERT INTO backup_runs(kind,status,started_at,finished_at) VALUES ('backup','failed',8812801,8812802);
+            WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<60)
+            INSERT INTO backup_runs(kind,status,started_at,finished_at) SELECT 'backup','success',11145500+x,11145500+x FROM n")
+            .execute(&db).await.unwrap();
+        let later = now+29*86400;
+        assert!(claim_drill(&db,1,later).await.unwrap().is_none());
+        let runs = protection_window(&db,later).await.unwrap();
+        assert_eq!(runs.len(),62);
+        assert!(build_30_day_history(&runs,later).iter().any(|day| day.status=="failed"));
+        assert!(compute_readiness(&[],&[],&runs,None,later).factors.iter().any(|f| f.id=="drill" && f.ok));
+        assert_eq!(claim_drill(&db,1,now+30*86400).await.unwrap(),Some(1));
+        assert!(!protection_window(&db,now+36*86400).await.unwrap().iter().any(|r| r.kind=="drill"));
+    }
 
     #[test]
     fn unfinished_backup_is_not_a_success() {

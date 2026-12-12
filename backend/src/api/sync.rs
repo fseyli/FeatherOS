@@ -58,6 +58,8 @@ pub struct SyncCheckResponse {
     pub checked_count: usize,
     pub up_to_date_count: usize,
     pub missing_or_modified: Vec<String>,
+    /// Only absent files with no recorded user deletion are safe to repair.
+    pub repairable: Vec<String>,
     /// Same size as the server's copy but a different time: send the SHA-256
     /// so the server can tell (only when the request left it out).
     pub need_hash: Vec<String>,
@@ -212,11 +214,25 @@ pub async fn check_delta(
     .await
     .map_err(|e| AppError::Internal(e.into()))?;
 
+    let prefix = format!("/Backups/{}/{}", body.device_id, body.target_folder);
+    let deleted: std::collections::HashSet<String> = sqlx::query_scalar::<_,String>(
+        "SELECT path FROM sync_deletions WHERE path=? OR path=? OR substr(path,1,length(?)+1)=? || '/'")
+        .bind(format!("/Backups/{}", body.device_id)).bind(&prefix).bind(&prefix).bind(&prefix)
+        .fetch_all(&state.db).await?.into_iter().collect();
+    let mut repairable = Vec::new();
+    for rel in &missing_or_modified {
+        let path = format!("{prefix}/{rel}");
+        if !Path::new(&path).ancestors().any(|p| deleted.contains(p.to_string_lossy().as_ref()))
+            && !tokio::fs::try_exists(root.join(path.trim_start_matches('/'))).await? {
+            repairable.push(rel.clone());
+        }
+    }
     Ok(Json(SyncCheckResponse {
         target_root: format!("/Backups/{}/{}", body.device_id, body.target_folder),
         checked_count,
         up_to_date_count,
         missing_or_modified,
+        repairable,
         need_hash,
         partial,
     }))
@@ -312,6 +328,25 @@ pub struct ChunkQuery {
     total: Option<u64>,
     sha256: Option<String>,
     mtime: Option<i64>,
+    transfer_id: Option<String>,
+}
+
+pub(crate) async fn remember_deletion(state: &AppState, path: &str) -> ApiResult<()> {
+    if path.starts_with("/Backups/") {
+        sqlx::query("INSERT OR IGNORE INTO sync_deletions(path) VALUES (?)")
+            .bind(path).execute(&state.db).await?;
+    }
+    Ok(())
+}
+
+fn chunk_partial(dest: &Path, q: &ChunkQuery) -> ApiResult<PathBuf> {
+    let Some(id) = q.transfer_id.as_deref() else { return Ok(super::files::partial_path(dest)); };
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) ||
+        q.sha256.as_deref().is_some_and(|sha| sha != id) {
+        return Err(AppError::BadRequest("invalid transfer identity".into()));
+    }
+    let key = Sha256::digest(format!("{}:{id}", dest.display()).as_bytes());
+    Ok(super::files::partial_path(&dest.with_file_name(hex::encode(key))))
 }
 
 fn chunk_target(state: &AppState, q: &ChunkQuery) -> ApiResult<PathBuf> {
@@ -329,7 +364,7 @@ fn chunk_target(state: &AppState, q: &ChunkQuery) -> ApiResult<PathBuf> {
 pub async fn chunk_status(State(state): State<AppState>, user: AuthUser, Query(q): Query<ChunkQuery>) -> ApiResult<Json<Value>> {
     user.require_scope("files")?;
     let dest = chunk_target(&state, &q)?;
-    let received = tokio::fs::metadata(super::files::partial_path(&dest)).await.map(|m| m.len()).unwrap_or(0);
+    let received = tokio::fs::metadata(chunk_partial(&dest, &q)?).await.map(|m| m.len()).unwrap_or(0);
     Ok(Json(json!({ "received": received })))
 }
 
@@ -349,7 +384,12 @@ pub async fn upload_chunk(
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let partial = super::files::partial_path(&dest);
+    let guard = state.lock_stack(&format!("__sync_{}", dest.display()))?;
+    let partial = chunk_partial(&dest, &q)?;
+    if total > i64::MAX as u64 || q.offset > total || body.len() as u64 > total - q.offset
+        || (total != 0 && body.is_empty()) {
+        return Err(AppError::BadRequest("invalid chunk range".into()));
+    }
     let mut current = tokio::fs::metadata(&partial).await.map(|m| m.len()).unwrap_or(0);
     // Offset 0 always starts over (the phone's file may have changed).
     if q.offset == 0 && current > 0 {
@@ -365,15 +405,17 @@ pub async fn upload_chunk(
     let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&partial).await?;
     file.write_all(&body).await?;
     file.flush().await?;
+    file.sync_all().await?;
     drop(file);
     let received = q.offset + body.len() as u64;
     if received < total {
         return Ok(Json(json!({ "received": received, "done": false })));
     }
 
-    let expected = q.sha256.clone().unwrap_or_default();
+    let expected = q.transfer_id.clone().or_else(|| q.sha256.clone()).unwrap_or_default();
     let (p, d, mtime) = (partial.clone(), dest.clone(), q.mtime);
     let actual = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        let _guard = guard;
         let actual = sha256_path(&p)?;
         if expected.trim().is_empty() || actual.eq_ignore_ascii_case(expected.trim()) {
             std::fs::rename(&p, &d)?;
@@ -387,7 +429,7 @@ pub async fn upload_chunk(
     })
     .await
     .map_err(|e| AppError::Internal(e.into()))??;
-    if let Some(expected) = q.sha256.as_deref().filter(|s| !s.trim().is_empty())
+    if let Some(expected) = q.transfer_id.as_deref().or(q.sha256.as_deref()).filter(|s| !s.trim().is_empty())
         && !actual.eq_ignore_ascii_case(expected.trim())
     {
         return Err(AppError::BadRequest(format!("SHA-256 mismatch: expected {expected}, got {actual}")));

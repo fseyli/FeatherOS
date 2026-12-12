@@ -48,8 +48,8 @@ import java.util.concurrent.TimeUnit
  *
  * 1. Lists every photo (and video, when switched on) the phone's gallery shows,
  *    in all folders: camera, screenshots, downloads, messaging apps and so on.
- * 2. Skips items this phone has already backed up (a small local list keyed by
- *    item, size and modified time), so later runs only touch new items.
+ * 2. Checks indexed items against server metadata. Only restore an absent
+ *    copy when the server can distinguish loss from an intentional deletion.
  * 3. Hashes the rest, asks the server which it still needs (`/sync/check`) and
  *    uploads those in resumable 8 MB pieces (`/sync/chunk`), so videos of any
  *    size go through.
@@ -97,7 +97,13 @@ class MediaBackupWorker(
         // On mobile data, videos can wait for Wi-Fi (setting, on by default).
         val metered = isMetered(applicationContext)
         val holdVideos = metered && store.getFlag(FLAG_VIDEOS_WIFI_ONLY, true)
-        val waiting = all.filter { it.key !in index }
+        val repairs = hashSetOf<String>()
+        for (batch in all.filter { it.key in index && !(holdVideos && it.isVideo) }.chunked(BATCH)) {
+            val status = check(api, endpoint.url, token, profile.deviceId,
+                batch.map { SyncFileManifest(it.relPath, it.size, it.mtime) }) ?: return Result.retry()
+            repairs += repairCandidates(status)
+        }
+        val waiting = all.filter { it.key !in index || it.relPath in repairs }
         val todo = if (holdVideos) waiting.filter { !it.isVideo } else waiting
         val heldBack = waiting.size - todo.size
         if (heldBack > 0) waitForWifi(applicationContext)
@@ -131,7 +137,7 @@ class MediaBackupWorker(
             val check = check(api, endpoint.url, token, profile.deviceId, batch.map { SyncFileManifest(it.relPath, it.size, it.mtime) })
                 ?: run {
                     index.save()
-                    return if (uploaded.get() > 0) Result.success() else Result.retry()
+                    return Result.retry()
                 }
             val missing = check.missingOrModified.toHashSet()
             // 2. Same size on the server but another time: the fingerprint decides.
@@ -141,9 +147,13 @@ class MediaBackupWorker(
                     runCatching { applicationContext.contentResolver.openInputStream(m.uri)?.use { FeatherApiClient.sha256Hex(it) } }
                         .getOrNull()?.let { SyncFileManifest(m.relPath, m.size, m.mtime, it) }
                 }
-                check(api, endpoint.url, token, profile.deviceId, hashed)?.let { missing += it.missingOrModified }
-                    ?: unsure.forEach { missing += it }
+                if (hashed.size != unsure.size) return Result.retry()
+                val confirmed = check(api, endpoint.url, token, profile.deviceId, hashed) ?: return Result.retry()
+                if (!confirmed.needHash.isNullOrEmpty()) return Result.retry()
+                missing += confirmed.missingOrModified
             }
+            if (batch.any { it.relPath in repairs && it.relPath in missing &&
+                    it.relPath !in check.repairable.orEmpty() }) return Result.retry()
             val partial = check.partial.orEmpty()
             // 3. Upload what's missing, a few files at a time.
             coroutineScope {
@@ -188,7 +198,7 @@ class MediaBackupWorker(
         val uploadedCount = uploaded.get()
         val failedCount = failed.get()
 
-        store.recordCameraSync(System.currentTimeMillis() / 1000L, uploadedCount)
+        if (failedCount == 0 && !isStopped) store.recordCameraSync(System.currentTimeMillis() / 1000L, uploadedCount)
         linkGallery(store, endpoint.url, token, profile.deviceName, profile.deviceId, force = uploadedCount > 0)
         if (uploadedCount > 0) {
             val extra = buildList {
@@ -200,7 +210,7 @@ class MediaBackupWorker(
                 "Backed up $uploadedCount new item${if (uploadedCount == 1) "" else "s"}" + if (extra.isNotEmpty()) " · $extra" else "",
             )
         }
-        return Result.success()
+        return if (failedCount > 0 || isStopped) Result.retry() else Result.success()
     }
 
     private suspend fun check(api: FeatherApiClient, url: String, token: String, deviceId: String, files: List<SyncFileManifest>) =
@@ -209,7 +219,8 @@ class MediaBackupWorker(
         } else {
             api.checkSyncDelta(url, token, SyncCheckRequest(deviceId = deviceId, targetFolder = TARGET, files = files))
                 .onFailure { android.util.Log.w(LOG, "Check failed: ${it.message}") }
-                .getOrNull()
+                .getOrNull()?.takeIf { it.checkedCount == files.size &&
+                    it.upToDateCount + it.needHash.orEmpty().size + it.missingOrModified.size == files.size }
         }
 
     /** The backup folder doubles as a Gallery library, so the photos show in Photos everywhere. */
@@ -464,3 +475,6 @@ class MediaBackupWorker(
         }
     }
 }
+
+internal fun repairCandidates(status: dev.featheros.client.network.SyncCheckResponse): Set<String> =
+    status.repairable.orEmpty().intersect(status.missingOrModified.toSet())

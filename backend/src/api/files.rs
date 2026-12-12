@@ -284,6 +284,7 @@ pub async fn rename(user: AuthUser, State(state): State<AppState>, Json(body): J
     if target.exists() {
         return Err(AppError::Conflict("a file or folder with that name already exists".into()));
     }
+    super::sync::remember_deletion(&state, &root.to_virtual(&source)).await?;
     tokio::fs::rename(&source, &target).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -330,6 +331,9 @@ pub async fn transfer(user: AuthUser, State(state): State<AppState>, Json(body):
         }
         if dest.starts_with(&src) {
             return Err(AppError::BadRequest("a folder cannot be moved into itself".into()));
+        }
+        if !body.copy && src.parent() != Some(dest.as_path()) {
+            super::sync::remember_deletion(&state, &root.to_virtual(&src)).await?;
         }
         sources.push(src);
     }
@@ -381,6 +385,7 @@ pub async fn delete(user: AuthUser, State(state): State<AppState>, Json(body): J
         targets.push(real);
     }
     for t in &targets {
+        super::sync::remember_deletion(&state, &root.to_virtual(t)).await?;
         if t.is_dir() {
             tokio::fs::remove_dir_all(t).await?;
         } else {

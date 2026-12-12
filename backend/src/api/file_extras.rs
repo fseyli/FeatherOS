@@ -160,6 +160,7 @@ pub(crate) async fn trash_path(state: &AppState, root: &Root, real: &std::path::
     OsRng.fill_bytes(&mut rnd);
     let base = real.file_name().and_then(|n| n.to_str()).unwrap_or("item");
     let trash_name = format!("{}_{}_{}", db::now(), hex::encode(rnd), base);
+    super::sync::remember_deletion(state, &normalized).await?;
     std::fs::rename(real, tdir.join(&trash_name)).map_err(|e| AppError::Internal(e.into()))?;
     let inserted = sqlx::query(
         "INSERT INTO file_trash_items (trash_name, original_virtual_path, is_dir, size_bytes, deleted_by, deleted_at)

@@ -748,7 +748,7 @@ pub(crate) async fn check_peer(state: &AppState, id: i64) -> ApiResult<Value> {
         let (_rule, _destination) = (guard, destination_guard);
         let op = feather_core::protocol::Op::BackupRun {
             key_id, kind: "feather".into(), target, sources: vec![source],
-            keep_daily: 0, keep_weekly: 0, keep_monthly: 0,
+            app_aware: false, keep_daily: 0, keep_weekly: 0, keep_monthly: 0,
         };
         let outcome = replication_result(op).await;
         if let Err(err) = save_replication_result(&db, id, outcome.as_deref(), db::now()).await {
@@ -790,7 +790,7 @@ async fn replication_result(op: feather_core::protocol::Op) -> Option<String> {
     };
     while let Some(event) = events.recv().await {
         match event {
-            Event::Exit { code: 0 } => return None,
+            Event::Value { .. } | Event::Exit { code: 0 } => return None,
             Event::Exit { code } => return Some(format!("Repository transfer exited with code {code}")),
             Event::Error { .. } => return Some("Repository transfer failed".into()),
             _ => {}

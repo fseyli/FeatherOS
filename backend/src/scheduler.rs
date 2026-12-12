@@ -75,8 +75,22 @@ async fn run_cycle(state: &AppState) {
         if let Err(err) = schedule_backups(state, now).await {
             tracing::warn!(%err, "backup scheduler failed");
         }
+        if let Err(err) = schedule_drills(state, now).await {
+            tracing::warn!(%err, "restore drill scheduler failed");
+        }
         evaluate_ha_replications(state, now).await;
     }
+}
+
+async fn schedule_drills(state: &AppState, now: i64) -> Result<(), sqlx::Error> {
+    let window: Option<(i64,i64,bool)> = sqlx::query_as(
+        "SELECT start_hour,end_hour,enabled FROM maintenance_windows WHERE id=1")
+        .fetch_optional(&state.db).await?;
+    let (start,end,enabled) = window.unwrap_or((2,5,true));
+    if !enabled || in_maintenance_window(((now/3600)%24) as u8,start,end) {
+        crate::api::backups::schedule_drills(state,now).await?;
+    }
+    Ok(())
 }
 
 async fn schedule_backups(state: &AppState, now: i64) -> Result<(), sqlx::Error> {

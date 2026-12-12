@@ -1,0 +1,39 @@
+name: Recover a synthetic household
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "25 5 1 * *"
+  push:
+    branches: [v0.3-validation]
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y restic
+      - run: cargo build --locked --manifest-path backend/Cargo.toml --workspace
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+      - run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 os-builder/tests/recovery.py create
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-household
+          path: fixture
+          retention-days: 1
+          if-no-files-found: error
+  replacement:
+    needs: backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-household
+          path: fixture
+      - run: sudo apt-get update && sudo apt-get install -y restic python3-argon2 python3-cryptography
+      - run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 os-builder/tests/recovery.py recover

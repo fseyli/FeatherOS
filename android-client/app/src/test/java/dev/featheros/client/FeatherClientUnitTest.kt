@@ -12,6 +12,14 @@ import org.junit.Test
 
 class FeatherClientUnitTest {
     @Test
+    fun remoteLossIsRepairedButDeletionsAndOlderServersArePreserved() {
+        val old = SyncCheckResponse(missingOrModified = listOf("gone", "trashed", "changed"))
+        assertEquals(emptySet<String>(), dev.featheros.client.workers.repairCandidates(old))
+        val current = old.copy(repairable = listOf("gone", "unknown"))
+        assertEquals(setOf("gone"), dev.featheros.client.workers.repairCandidates(current))
+    }
+
+    @Test
     fun normalizesServerUrlsCleanly() {
         assertEquals("http://192.168.1.42:8080", ServerDiscovery.normalizeUrl("192.168.1.42"))
         assertEquals("http://100.80.12.5:8080", ServerDiscovery.normalizeUrl("100.80.12.5:8080/"))
