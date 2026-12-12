@@ -184,6 +184,7 @@ def check_tools(guest):
         docker compose version
         docker info >/dev/null
         smartctl --version
+        modprobe zfs
         zpool --version
         systemctl is-active feather-agent featheros
     """)

@@ -41,12 +41,30 @@ try {
 gh release download --pattern 'Feather_*_x64-setup.exe' --dir previous
 $previous = (Get-Item previous/*.exe).FullName
 $dest = Join-Path $env:RUNNER_TEMP 'FeatherUpgrade'
-foreach ($installer in @($previous, $candidate)) {
-    $proc = Start-Process -WindowStyle Hidden -FilePath $installer -ArgumentList "/S /D=$dest" -Wait -PassThru
-    if ($proc.ExitCode -ne 0) { throw 'Silent installation failed' }
-    $installed = Join-Path $dest 'feather-windows-client.exe'
-    if (!(Test-Path -LiteralPath $installed)) { throw 'Missing installed application' }
+# Compare the upgraded file with the actual signed NSIS payload, independently
+# of any packaging-time changes to Cargo's output directory.
+$payload = Join-Path $env:RUNNER_TEMP 'FeatherPayload'
+$exe = 'feather-windows-client.exe'
+7z e -y "-o$payload" $candidate -r $exe
+$expected = Join-Path $payload $exe
+$payloadSig = Get-AuthenticodeSignature -LiteralPath $expected
+if ($payloadSig.SignerCertificate.Thumbprint -ne $sig.SignerCertificate.Thumbprint -or
+    (!$test -and $payloadSig.Status -ne 'Valid')) {
+    throw 'Packaged program signature verification failed'
 }
-if ((Get-FileHash $installed).Hash -ne (Get-FileHash windows-client/src-tauri/target/release/feather-windows-client.exe).Hash) {
-    throw 'Installed binary differs from signed build'
+$installed = Join-Path $dest $exe
+$before = $null
+foreach ($installer in @($previous, $candidate)) {
+    $flags = if ($installer -eq $candidate) { '/S /UPDATE' } else { '/S' }
+    $proc = Start-Process -WindowStyle Hidden -FilePath $installer -ArgumentList "$flags /D=$dest" -Wait -PassThru
+    if ($proc.ExitCode -ne 0) { throw 'Silent installation failed' }
+    if (!(Test-Path -LiteralPath $installed)) { throw 'Missing installed application' }
+    $actual = (Get-FileHash -LiteralPath $installed).Hash
+    $product = (Get-Item -LiteralPath $installed).VersionInfo.ProductVersion
+    Write-Host "Installed $product with SHA-256 $actual"
+    if ($installer -eq $previous) { $before = $actual }
+}
+$expectedHash = (Get-FileHash -LiteralPath $expected).Hash
+if ($before -eq $actual -or $actual -ne $expectedHash -or $product -notin @($version, "$version.0")) {
+    throw "Expected installed version $version and SHA-256 $expectedHash after upgrade"
 }

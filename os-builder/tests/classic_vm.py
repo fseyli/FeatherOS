@@ -56,7 +56,7 @@ d-i debian-installer/exit/poweroff boolean true
         "-append", "auto=true priority=critical locale=en_US.UTF-8 keyboard-configuration/xkb-keymap=us "
                    "interface=auto console=ttyS0,115200n8 DEBIAN_FRONTEND=text"])
     try:
-        if installer.process.wait(timeout=1800):
+        if installer.process.wait(timeout=1200):
             raise RuntimeError("Installer exited abnormally")
     finally:
         installer.close()
@@ -104,6 +104,7 @@ def verify(work, folder, tag, cloud):
     with boot(work, bios=True) as guest:
         health = until(lambda: guest.api(8080, "v1/health"))
         assert health["version"] == version, health
+        until(lambda: guest.run("/usr/bin/systemctl", "is-active", "docker") == "active")
         check_tools(guest)
         guest.api(8080, "v1/auth/setup", {"username": "owner", "password": password})
         guest.run("/bin/sh", "-ec", "printf feather-release-test > /DATA/persistence-test; sync")
@@ -128,6 +129,6 @@ if __name__ == "__main__":
             verify(work, args.folder.resolve(), args.tag, args.cloud.resolve() if args.cloud else None)
         except Exception:
             for log in work.glob("*.log"):
-                print(log.read_bytes()[-3500:].decode(errors="replace"), flush=True)
+                print(log.read_bytes()[-5000:].decode(errors="replace"), flush=True)
             raise
     print("Verified installation, restart, scheduled backup and restore")
