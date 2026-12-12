@@ -338,6 +338,11 @@ pub fn upgrade_fields(text: &str, vars: &HashMap<String,String>) -> Result<std::
 }
 
 /// Host paths of bind mounts (named volumes are skipped).
+pub fn host_paths(doc: &Value, vars: &HashMap<String,String>) -> Vec<String> {
+    services(doc).into_iter().flat_map(|map| map.values())
+        .filter_map(Value::as_mapping).flat_map(|svc|bind_sources(svc,vars)).collect()
+}
+
 fn bind_sources(service: &Mapping, vars: &HashMap<String, String>) -> Vec<String> {
     let Some(volumes) = service.get("volumes").and_then(Value::as_sequence) else {
         return Vec::new();

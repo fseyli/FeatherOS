@@ -89,15 +89,17 @@ impl Jobs {
 
     /// Mark jobs left running by a previous process as interrupted.
     pub async fn recover(&self) -> ApiResult<u64> {
+        let mut tx = self.db.begin().await?;
         let done = sqlx::query(
             "UPDATE jobs SET state = 'interrupted', finished_at = ?, error = 'Feather restarted while this job was running; its outcome is unknown' WHERE state = 'running'",
         )
         .bind(db::now())
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE backup_runs SET status='partial', finished_at=?, summary='Daemon restarted; outcome unknown' WHERE status='running'").bind(db::now()).execute(&self.db).await?;
-        sqlx::query("UPDATE backup_jobs SET last_status='partial', last_summary='Daemon restarted; outcome unknown' WHERE last_status='running'").execute(&self.db).await?;
-        sqlx::query("UPDATE ha_replications SET last_status='partial',last_summary='Daemon restarted; transfer outcome unknown' WHERE last_status='running'").execute(&self.db).await?;
+        sqlx::query("UPDATE backup_runs SET status='partial', finished_at=?, summary='Daemon restarted; outcome unknown' WHERE status='running'").bind(db::now()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE backup_jobs SET last_status='partial', last_summary='Daemon restarted; outcome unknown' WHERE last_status='running'").execute(&mut *tx).await?;
+        sqlx::query("UPDATE ha_replications SET last_status='partial',last_summary='Daemon restarted; transfer outcome unknown' WHERE last_status='running'").execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(done.rows_affected())
     }
 
@@ -136,14 +138,21 @@ impl Jobs {
         let job_id = id.clone();
         if let Some(control) = control { self.controls.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), control); }
         tokio::spawn(async move {
+            let mut remaining = 1024 * 1024usize;
             let mut seq = 0i64;
             let mut outcome: Option<JobEvent> = None;
             let mut stopped = false;
             while let Some(event) = events.recv().await {
                 match event {
-                    RunEvent::Line { stream, text } => {
+                    RunEvent::Line { stream, mut text } => {
                         seq += 1;
-                        if seq <= MAX_LINES {
+                        if text.len() > 8192 {
+                            let mut end = 8192;
+                            while !text.is_char_boundary(end) { end -= 1; }
+                            text.truncate(end);
+                        }
+                        if seq <= MAX_LINES && text.len() < remaining {
+                            remaining -= text.len() + 1;
                             let stored = sqlx::query("INSERT INTO job_log (job_id, seq, ts, stream, text) VALUES (?, ?, ?, ?, ?)")
                                 .bind(&job_id)
                                 .bind(seq)
@@ -192,8 +201,10 @@ impl Jobs {
                 .await;
             if let Err(err) = saved {
                 tracing::error!(error = %err, job = %job_id, "cannot record the job result");
+                let _ = tx.send(JobEvent::Error { message: "Could not persist the job result".into() });
+            } else {
+                let _ = tx.send(outcome);
             }
-            let _ = tx.send(outcome);
             jobs.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&job_id);
             jobs.controls.lock().unwrap_or_else(|e| e.into_inner()).remove(&job_id);
             jobs.prune().await;

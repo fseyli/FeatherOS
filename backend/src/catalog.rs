@@ -344,6 +344,7 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<usize, String> {
         if total > MAX_TOTAL_BYTES {
             return Err("the catalog archive is too large".into());
         }
+        feather_core::durable::reserve(dest,entry.size()).map_err(|e|e.to_string())?;
         let target = dest.join(&relative);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

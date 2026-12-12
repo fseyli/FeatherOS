@@ -86,9 +86,10 @@ async fn main() -> anyhow::Result<()> {
     };
     let docker = match docker_conn {
         Ok(docker) => {
-            match docker.version().await {
-                Ok(v) => tracing::info!(version = v.version.as_deref().unwrap_or("?"), "connected to Docker"),
-                Err(err) => tracing::warn!(error = %err, "Docker is not reachable yet; app features wait for it"),
+            match tokio::time::timeout(Duration::from_secs(3),docker.version()).await {
+                Ok(Ok(v)) => tracing::info!(version = v.version.as_deref().unwrap_or("?"), "connected to Docker"),
+                Ok(Err(err)) => tracing::warn!(error = %err, "Docker is not reachable yet; app features wait for it"),
+                Err(_) => tracing::warn!("Docker startup check timed out"),
             }
             Some(docker)
         }
@@ -112,8 +113,9 @@ async fn main() -> anyhow::Result<()> {
     match state.jobs.recover().await {
         Ok(0) => {}
         Ok(n) => tracing::warn!(jobs = n, "marked jobs from the previous run as interrupted"),
-        Err(err) => tracing::error!(error = %err, "cannot recover jobs"),
+        Err(err) => return Err(anyhow::anyhow!("cannot recover jobs: {err}")),
     }
+    api::shares::watch_mounts(state.clone());
     api::storage::spawn_scheduler(state.clone());
     api::network::spawn_proxy_sync(state.clone());
     api::pulse::spawn_recorder(state.clone());

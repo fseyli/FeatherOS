@@ -289,12 +289,12 @@ pub async fn upload_file(
     let root = std::fs::canonicalize(&state.cfg.files_root)
         .map_err(|_| AppError::Unavailable(format!("{} does not exist", state.cfg.files_root.display())))?;
     let dest = root.join("Backups").join(device_id).join(target_folder).join(&rel);
+    feather_core::volumes::require(&dest,false)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| AppError::Internal(e.into()))?;
     }
-    let tmp = dest.with_extension("feather-sync-tmp");
-    std::fs::write(&tmp, &body).map_err(|e| AppError::Internal(e.into()))?;
-    std::fs::rename(&tmp, &dest).map_err(|e| AppError::Internal(e.into()))?;
+    feather_core::durable::reserve(&dest, body.len() as u64)?;
+    feather_core::durable::replace(&dest, &body).await?;
     if let Some(t) = headers.get("x-mtime").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok()) {
         set_mtime(&dest, t);
     }
@@ -359,7 +359,9 @@ fn chunk_target(state: &AppState, q: &ChunkQuery) -> ApiResult<PathBuf> {
     let rel = sanitize_rel_path(&q.rel_path)?;
     let root = std::fs::canonicalize(&state.cfg.files_root)
         .map_err(|_| AppError::Unavailable(format!("{} does not exist", state.cfg.files_root.display())))?;
-    Ok(root.join("Backups").join(&q.device_id).join(&q.target_folder).join(rel))
+    let dest = root.join("Backups").join(&q.device_id).join(&q.target_folder).join(rel);
+    feather_core::volumes::require(&dest,false)?;
+    Ok(dest)
 }
 
 /// `GET /api/v1/sync/chunk?deviceId=&targetFolder=&relPath=` — bytes already
@@ -412,11 +414,13 @@ pub async fn upload_chunk(
     if q.offset != current {
         return Err(AppError::Conflict(format!("expected offset {current}")));
     }
+    feather_core::durable::reserve(&partial, body.len() as u64)?;
     let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&partial).await?;
     file.write_all(&body).await?;
     file.flush().await?;
     file.sync_all().await?;
     drop(file);
+    if current == 0 { feather_core::durable::sync_dir(partial.parent().unwrap()).await?; }
     let received = q.offset + body.len() as u64;
     if received < total {
         return Ok(Json(json!({ "received": received, "done": false })));
@@ -493,12 +497,14 @@ pub async fn upload_inbox(
     let root = std::fs::canonicalize(&state.cfg.files_root)
         .map_err(|_| AppError::Unavailable(format!("{} does not exist", state.cfg.files_root.display())))?;
     let inbox = root.join("Inbox");
+    feather_core::volumes::require(&inbox,false)?;
     std::fs::create_dir_all(&inbox).map_err(|e| AppError::Internal(e.into()))?;
     let mut dest = inbox.join(&safe_name);
     if dest.exists() {
         dest = inbox.join(format!("{}_{}", db::now(), safe_name));
     }
-    std::fs::write(&dest, &body).map_err(|e| AppError::Internal(e.into()))?;
+    feather_core::durable::reserve(&dest, body.len() as u64)?;
+    feather_core::durable::replace(&dest, &body).await?;
     let final_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name);
     Ok(Json(json!({
         "stored": true,

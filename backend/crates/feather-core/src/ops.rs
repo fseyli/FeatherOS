@@ -62,7 +62,10 @@ async fn dispatch(op: Op, ctx: &Context, tx: &mpsc::Sender<Event>) -> Result<Eve
             Ok(Event::Exit { code })
         }
         Op::ApplyShares { shares } => {
-            let warnings = shares::apply(&shares, &ctx.share_root).await?;
+            let available: Vec<_> = shares.into_iter().filter(|s| {
+                crate::volumes::require(std::path::Path::new(&s.path),false).is_ok()
+            }).collect();
+            let warnings = shares::apply(&available, &ctx.share_root).await?;
             Ok(Event::Value { value: json!({ "warnings": warnings }) })
         }
         Op::NetworkApply { iface, config } => {
@@ -176,12 +179,31 @@ async fn dispatch(op: Op, ctx: &Context, tx: &mpsc::Sender<Event>) -> Result<Eve
             let bundle = updates::build_support_bundle().await;
             Ok(Event::Value { value: json!({ "bundle": bundle }) })
         }
+        Op::AppCheckpoint {stack,restore} => {
+            if !cfg!(target_os="linux") {return Err(CoreError::unavailable("checkpoints require Linux"))}
+            let data = ctx.share_root.join("AppData").join(&stack);
+            crate::volumes::require(&data,true).map_err(|err|CoreError::unavailable(err.to_string()))?;
+            let out=tokio::process::Command::new("/usr/bin/python3")
+                .args(["-I","-c",include_str!("checkpoint.py")]).arg(&ctx.state_dir)
+                .arg(stack).arg(if restore {"restore"} else {"save"})
+                .kill_on_drop(true).output().await.map_err(|err| CoreError::internal(err.to_string()))?;
+            if !out.status.success() {
+                tracing::warn!("application checkpoint failed: {}",String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown"));
+                return Err(CoreError::internal("Could not verify an exclusive application data checkpoint"));
+            }
+            let value = serde_json::from_slice(&out.stdout).map_err(|e|CoreError::internal(e.to_string()))?;
+            Ok(Event::Value {value})
+        }
         Op::BackupInit { key_id, kind, target, password } => {
             let msg = backup::init_repo(&ctx.state_dir, &key_id, &kind, &target, &password).await?;
             Ok(Event::Value { value: json!({ "message": msg }) })
         }
         Op::BackupRun { key_id, kind, target, sources, app_aware, keep_daily, keep_weekly, keep_monthly } => {
             backup::validate_source_paths(&sources)?;
+            for source in &sources {
+                crate::volumes::require(std::path::Path::new(source),true)
+                    .map_err(|e|CoreError::unavailable(e.to_string()))?;
+            }
             let job = json!({"op":"backup", "kind":kind, "sources":sources, "app":app_aware,
                 "keep":[keep_daily.min(365),keep_weekly.min(104),keep_monthly.min(120)]});
             let value = backup::recover(&ctx.state_dir, &key_id, &kind, &target, job).await?;
@@ -236,6 +258,9 @@ async fn dispatch(op: Op, ctx: &Context, tx: &mpsc::Sender<Event>) -> Result<Eve
         }
         Op::StorageAdapterFormat { request } => {
             let mount_point = storage_adapters::format_and_mount(&request).await?;
+            if ctx.state_dir == std::path::Path::new("/var/lib/feather-agent") {
+                crate::volumes::refresh(false).await.map_err(|e| CoreError::internal(e.to_string()))?;
+            }
             Ok(Event::Value { value: json!({ "mountPoint": mount_point }) })
         }
         Op::LuksDataFormat { name, device, passphrase } => {

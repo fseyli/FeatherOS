@@ -38,6 +38,9 @@ use crate::{
     state::{AppState, StackGuard},
 };
 
+#[path = "stack_upgrade.rs"]
+mod upgrade;
+
 const COMPOSE_FILE: &str = "docker-compose.yml";
 const MAX_COMPOSE_BYTES: usize = 512 * 1024;
 
@@ -246,11 +249,9 @@ pub async fn write_compose(loc: &StackLocation, text: &str) -> ApiResult<()> {
     tokio::fs::create_dir_all(&loc.dir).await?;
     if tokio::fs::try_exists(&loc.file).await.unwrap_or(false) {
         let backup = loc.file.with_extension("yml.bak");
-        tokio::fs::copy(&loc.file, &backup).await?;
+        feather_core::durable::replace(&backup, &tokio::fs::read(&loc.file).await?).await?;
     }
-    let tmp = loc.file.with_extension("yml.tmp");
-    tokio::fs::write(&tmp, text).await?;
-    tokio::fs::rename(&tmp, &loc.file).await?;
+    feather_core::durable::replace(&loc.file, text.as_bytes()).await?;
     Ok(())
 }
 
@@ -272,7 +273,7 @@ fn compose_command(state: &AppState, loc: &StackLocation) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(false);
+        .kill_on_drop(true);
     cmd
 }
 
@@ -313,17 +314,23 @@ pub enum RunEvent {
 
 /// Run a compose action in the background. The process keeps running if the
 /// client disconnects; `events` receives its output while anyone listens.
-pub fn spawn_action(
+type PendingAction = (mpsc::Receiver<RunEvent>,tokio::sync::oneshot::Sender<()>);
+
+fn spawn_action(
     state: AppState,
     loc: StackLocation,
     action: &str,
     guard: StackGuard,
     stop: Option<tokio::sync::watch::Receiver<bool>>,
-) -> ApiResult<mpsc::Receiver<RunEvent>> {
+) -> ApiResult<PendingAction> {
     let steps = action_steps(action).ok_or_else(|| AppError::BadRequest(format!("unknown action `{action}`")))?;
+    let updating = action=="update";
+    let deploying = action=="up";
+    let (ready,registered)=tokio::sync::oneshot::channel();
     let (tx, rx) = mpsc::channel(256);
     tokio::spawn(async move {
         let _guard = guard;
+        if registered.await.is_err() {return}
         let mut code = 0;
         for args in steps {
             if stop.as_ref().is_some_and(|s| *s.borrow()) {
@@ -336,7 +343,12 @@ pub fn spawn_action(
                     text: format!("$ docker compose {}", args.join(" ")),
                 })
                 .await;
-            match run_step(&state, &loc, &args, &tx).await {
+            let result = if updating && args[0]=="up" {
+                upgrade::deploy(&state,&loc,&tx).await
+            } else {
+                run_step(&state, &loc, &args, &tx).await
+            };
+            match result {
                 Ok(0) => {}
                 Ok(failed) => {
                     code = failed;
@@ -348,9 +360,13 @@ pub fn spawn_action(
                 }
             }
         }
+        if deploying && code == 0 && let Err(err)=upgrade::remember(&state,&loc).await {
+            let _=tx.send(RunEvent::Error{message:err.to_string()}).await;
+            return;
+        }
         let _ = tx.send(RunEvent::Done { code }).await;
     });
-    Ok(rx)
+    Ok((rx,ready))
 }
 
 async fn run_step(
@@ -600,6 +616,7 @@ pub async fn save(
         return Ok((StatusCode::BAD_REQUEST, Json(report)));
     }
     let _guard = state.lock_stack(&name)?;
+    if created {feather_core::volumes::require(&state.cfg.apps_data_dir.join(&name),false)?;}
     // Snapshot the previous compose revision into SQLite for 1-click rollback (M7).
     if let Ok(prev) = tokio::fs::read_to_string(&loc.file).await {
         let prev_env = tokio::fs::read_to_string(loc.dir.join(".env")).await.unwrap_or_default();
@@ -646,7 +663,8 @@ pub async fn remove(
         if !docker_up {
             return Err(AppError::Unavailable("Docker is not reachable; cannot stop the stack".into()));
         }
-        let mut events = spawn_action(state.clone(), loc.clone(), "down", guard, None)?;
+        let (mut events,ready) = spawn_action(state.clone(), loc.clone(), "down", guard, None)?;
+        let _=ready.send(());
         let mut failure = None;
         while let Some(event) = events.recv().await {
             match event {
@@ -706,12 +724,12 @@ pub async fn run(
         let (signal, stop) = tokio::sync::watch::channel(false);
         let cancellable = query.action == "update";
         match prepare_run(&state, &name, &query.action, cancellable.then_some(stop)).await {
-            Ok(events) => {
+            Ok((events,ready)) => {
                 db::audit(&state.db, Some(&user.username), &format!("stack.{}", query.action), Some(&name), None)
                     .await;
                 let title = format!("{} {name}", action_title(&query.action));
                 let followed = match state.jobs.start_controlled(&format!("stack.{}", query.action), &title, Some(&name), Some(&user.username), events, cancellable.then_some(signal)).await {
-                    Ok(id) => state.jobs.follow(&id).await,
+                    Ok(id) => {let _=ready.send(());state.jobs.follow(&id).await},
                     Err(err) => Err(err),
                 };
                 match followed {
@@ -730,11 +748,25 @@ pub async fn run(
     }))
 }
 
-async fn prepare_run(state: &AppState, name: &str, action: &str, stop: Option<tokio::sync::watch::Receiver<bool>>) -> ApiResult<mpsc::Receiver<RunEvent>> {
+async fn prepare_run(state: &AppState, name: &str, action: &str, stop: Option<tokio::sync::watch::Receiver<bool>>) -> ApiResult<PendingAction> {
     let docker = state.docker()?;
     let containers = docker::list_containers(docker).await?;
     let loc = locate(state, name, &containers).await?;
 
+    if matches!(action,"up"|"start"|"restart"|"update") {
+        let text=tokio::fs::read_to_string(&loc.file).await?;
+        let doc=compose::parse(&text).map_err(AppError::BadRequest)?;
+        for bind in compose::host_paths(&doc,&stack_vars(state,&loc).await) {
+            feather_core::volumes::require(&loc.dir.join(bind),true)?;
+        }
+        for c in containers.iter().filter(|c| c.project.as_deref()==Some(name)) {
+            for mount in docker.inspect_container(&c.id,None).await?.mounts.unwrap_or_default() {
+                if let Some(source)=mount.source {
+                    feather_core::volumes::require(Path::new(&source),true)?;
+                }
+            }
+        }
+    }
     // Refuse to start a stack whose ports are taken by another container.
     if matches!(action, "up" | "update" | "start") {
         let text = tokio::fs::read_to_string(&loc.file).await?;
@@ -848,7 +880,7 @@ pub async fn rollback_revision(
     }
     write_compose(&loc, &target_compose).await?;
     if !target_env.is_empty() {
-        let _ = tokio::fs::write(loc.dir.join(".env"), &target_env).await;
+        feather_core::durable::replace(&loc.dir.join(".env"),target_env.as_bytes()).await?;
     }
     db::audit(&state.db, Some(&user.username), "stack.rollback", Some(&format!("{name} -> rev #{rev_id}")), None).await;
     Ok(Json(serde_json::json!({ "rolledBackTo": rev_id })))

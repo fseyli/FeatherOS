@@ -81,6 +81,8 @@ pub enum Op {
     RecoveryResetNetwork,
     /// Generate a redacted diagnostic support bundle.
     RecoverySupportBundle,
+    /// Snapshot or exchange stopped, stack-owned data directories.
+    AppCheckpoint { stack: String, restore: bool },
     /// Initialize a restic repository and store its keyfile root-only.
     BackupInit { key_id: String, kind: String, target: String, password: String },
     /// Run a restic backup + retention prune (streamed).
@@ -175,6 +177,7 @@ impl Op {
             Op::RescueHealthCheck { .. } => "rescue_health_check".into(),
             Op::RecoveryResetNetwork => "recovery_reset_network".into(),
             Op::RecoverySupportBundle => "recovery_support_bundle".into(),
+            Op::AppCheckpoint { stack,restore } => format!("app_checkpoint {stack} restore={restore}"),
             Op::BackupInit { key_id, .. } => format!("backup_init {key_id}"),
             Op::BackupRun { key_id, .. } => format!("backup_run {key_id}"),
             Op::BackupVerify { key_id, .. } => format!("backup_verify {key_id}"),

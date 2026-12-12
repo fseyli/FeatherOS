@@ -14,6 +14,7 @@ pub mod client;
 pub mod disks;
 pub mod docker_policy;
 pub mod doctor;
+pub mod durable;
 pub mod error;
 pub mod exec;
 pub mod firewall;
@@ -33,6 +34,7 @@ pub mod shares;
 pub mod storage_adapters;
 pub mod updates;
 pub mod virt;
+pub mod volumes;
 pub mod wire;
 pub mod wireguard;
 

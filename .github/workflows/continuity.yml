@@ -1,0 +1,24 @@
+name: Household continuity
+on:
+  workflow_dispatch:
+  push:
+    branches: [v0.4-validation]
+  schedule:
+    - cron: "15 5 * * 6"
+permissions:
+  contents: read
+jobs:
+  failures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y restic rsync python3-websocket libfaketime
+      - run: cargo build --locked --manifest-path backend/Cargo.toml --workspace
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+      - name: Replace a disk and roll back a failed database migration
+        run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 -u os-builder/tests/continuity.py online
+      - name: Run local workloads with only loopback and advance the clock one day
+        run: sudo env GITHUB_ACTIONS=true unshare --net /usr/bin/python3 -u os-builder/tests/continuity.py offline

@@ -296,6 +296,8 @@ pub async fn scrub_pool(
     if !zfs::valid_pool_name(&name) {
         return Err(AppError::NotFound);
     }
+    let _guard = state.lock_stack("__disk_maintenance")?;
+    if !query.stop { super::insights::allow_scrub(&state,&name).await?; }
     let args: Vec<&str> = if query.stop { vec!["scrub", "-s", &name] } else { vec!["scrub", &name] };
     sys::run_ok("zpool", args, sys::SHORT).await?;
     db::audit(&state.db, Some(&user.username), if query.stop { "storage.scrub_stop" } else { "storage.scrub" }, Some(&name), None).await;

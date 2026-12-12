@@ -574,8 +574,29 @@ pub(crate) async fn start_backup(state: &AppState, job_id: i64, username: &str, 
         keep_weekly: kw as u32,
         keep_monthly: km as u32,
     };
-    let events = run_agent_backup(state.clone(), op, Some(job_id), Some(dest_id), "backup", guard);
-    state.jobs.start("backup.run", &format!("Backup: {job_name}"), None, Some(username), events).await
+    let (events, ready) = run_agent_backup(state.clone(), op, Some(job_id), Some(dest_id), "backup", guard);
+    let started = state.jobs.start("backup.run", &format!("Backup: {job_name}"), None, Some(username), events).await;
+    if started.is_ok() {
+        let _ = ready.send(());
+    } else {
+        sqlx::query("UPDATE backup_jobs SET last_status='failed',last_summary='Job registration failed' WHERE id=? AND last_started_at=?")
+            .bind(job_id).bind(now).execute(&state.db).await?;
+    }
+    started
+}
+
+/// An evacuation credits only its actual paths. It cannot advance a larger
+/// scheduled job or prune the last good snapshots while a disk is failing.
+pub(crate) async fn evacuate(state:&AppState, destination:i64, sources:Vec<String>) -> ApiResult<String> {
+    let guard=state.lock_stack(&format!("__backup_dest_{destination}"))?;
+    let (key_id,kind,target):(String,String,String)=sqlx::query_as(
+        "SELECT key_id,kind,target FROM backup_destinations WHERE id=? AND kind IN ('local','usb')")
+        .bind(destination).fetch_one(&state.db).await?;
+    let op=Op::BackupRun{key_id,kind,target,sources,app_aware:true,keep_daily:0,keep_weekly:0,keep_monthly:0};
+    let (events,ready)=run_agent_backup(state.clone(),op,None,Some(destination),"backup",guard);
+    let id=state.jobs.start("backup.evacuate","Disk evacuation",None,Some("feather"),events).await?;
+    let _=ready.send(());
+    Ok(id)
 }
 
 pub async fn verify_destination(
@@ -633,11 +654,11 @@ pub(crate) async fn schedule_drills(state: &AppState, now: i64) -> Result<(), sq
         let Some(cursor) = claim_drill(&state.db,id,now).await? else { continue };
         let op = Op::BackupRestore { key_id,kind,target,snapshot_id,target_dir:String::new(),
             is_drill:true,cursor:Some(cursor as u64) };
-        let events = run_agent_backup(state.clone(),op,None,Some(id),"drill",guard);
+        let (events, ready) = run_agent_backup(state.clone(),op,None,Some(id),"drill",guard);
         if let Err(err) = state.jobs.start("backup.drill",&format!("Restore drill: {name}"),
             None,Some("scheduler"),events).await {
             tracing::warn!(%err,"could not record scheduled restore drill");
-        }
+        } else { let _ = ready.send(()); }
         break;
     }
     Ok(())
@@ -766,9 +787,9 @@ fn stream_backup_op(
     upgrade.on_upgrade(move |mut socket| async move {
         let started = match state.lock_stack(&lock_key) {
             Ok(guard) => {
-                let events = run_agent_backup(state.clone(), op, job_id, dest_id, run_kind, guard);
+                let (events, ready) = run_agent_backup(state.clone(), op, job_id, dest_id, run_kind, guard);
                 match state.jobs.start(job_kind, &title, None, Some(&username), events).await {
-                    Ok(id) => state.jobs.follow(&id).await.map_err(|e| e.to_string()),
+                    Ok(id) => { let _ = ready.send(()); state.jobs.follow(&id).await.map_err(|e| e.to_string()) },
                     Err(err) => Err(err.to_string()),
                 }
             }
@@ -793,10 +814,12 @@ fn run_agent_backup(
     dest_id: Option<i64>,
     run_kind: &'static str,
     guard: StackGuard,
-) -> mpsc::Receiver<RunEvent> {
+) -> (mpsc::Receiver<RunEvent>, tokio::sync::oneshot::Sender<()>) {
+    let (ready, registered) = tokio::sync::oneshot::channel();
     let (tx, rx) = mpsc::channel(256);
     tokio::spawn(async move {
         let _guard = guard;
+        if registered.await.is_err() { return; }
         let started_at = db::now();
         let run_insert = sqlx::query(
             "INSERT INTO backup_runs (job_id, destination_id, kind, status, started_at) VALUES (?, ?, ?, 'running', ?)",
@@ -899,7 +922,7 @@ fn run_agent_backup(
             else { RunEvent::Error { message: summary } };
         let _ = tx.send(terminal).await;
     });
-    rx
+    (rx,ready)
 }
 
 // ---------------------------------------------------------------------------

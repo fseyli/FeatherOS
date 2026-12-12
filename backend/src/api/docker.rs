@@ -219,6 +219,13 @@ pub async fn container_action(
     user.require_admin()?;
     validate_container_id(&id)?;
     let docker = state.docker()?;
+    if matches!(action.as_str(),"start"|"restart") {
+        for mount in docker.inspect_container(&id,None).await?.mounts.unwrap_or_default() {
+            if let Some(source) = mount.source {
+                feather_core::volumes::require(std::path::Path::new(&source),true)?;
+            }
+        }
+    }
     let result = match action.as_str() {
         "start" => docker.start_container(&id, None).await.map(|_| ()),
         "stop" => docker

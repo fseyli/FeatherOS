@@ -612,7 +612,10 @@ pub async fn migration_apply(
             skipped.push(json!({ "name": app.name, "reason": err.to_string() }));
             continue;
         }
-        let _ = tokio::fs::create_dir_all(state.cfg.apps_data_dir.join(&app.name)).await;
+        let data = state.cfg.apps_data_dir.join(&app.name);
+        if feather_core::volumes::require(&data,false).is_ok() {
+            let _=tokio::fs::create_dir_all(data).await;
+        }
         imported.push(app.name);
     }
 

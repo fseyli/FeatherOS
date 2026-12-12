@@ -95,7 +95,7 @@ pub async fn add_source(
             "the catalog must be an http(s) URL to a zip archive or an absolute folder path".into(),
         ));
     }
-    let result = sqlx::query("INSERT INTO store_sources (name, url, created_at) VALUES (?, ?, ?)")
+    let result = sqlx::query("INSERT INTO store_sources (name, url, created_at,retry_at) VALUES (?, ?, ?,0)")
         .bind(name)
         .bind(url)
         .bind(db::now())
@@ -134,118 +134,107 @@ pub async fn remove_source(user: AuthUser, State(state): State<AppState>, Path(i
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Download/extract (or read) a catalog and replace its apps. The outcome is
-/// recorded on the source row instead of being returned as an error, so a
-/// broken catalog never blocks the others.
-/// Once after the update that added screenshots: refresh every catalog in
-/// the background so existing apps get their screenshots without a manual Sync.
+/// Retry each failed source independently. A crash leaves its slot due.
 pub fn spawn_screenshot_refresh(state: AppState) {
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-        let done: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = 'store_screenshots_v1'")
-            .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
-        if done.is_some() {
-            return;
+        use std::time::Duration;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        if let Err(err) = seed_refresh(&state.db).await {
+            tracing::warn!(%err,"catalog refresh initialization failed");
         }
-        let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM store_sources").fetch_all(&state.db).await.unwrap_or_default();
-        for (id,) in ids {
-            sync_source(&state, id).await;
+        loop {
+            let ids = sqlx::query_scalar::<_,i64>(
+                "SELECT id FROM store_sources WHERE retry_at<=? ORDER BY retry_at,id LIMIT 8")
+                .bind(db::now()).fetch_all(&state.db).await.unwrap_or_default();
+            futures_util::stream::iter(ids).for_each_concurrent(2, |id| sync_source(&state,id)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
         }
-        let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('store_screenshots_v1', '1')").execute(&state.db).await;
     });
 }
 
-async fn sync_source(state: &AppState, id: i64) {
-    let outcome = match load_source(state, id).await {
-        Ok(source) => fetch_and_index(state, &source).await,
-        Err(_) => return,
-    };
-    let result = match outcome {
-        Ok((format, count)) => {
-            sqlx::query(
-                "UPDATE store_sources SET format = ?, app_count = ?, last_synced_at = ?, last_error = NULL WHERE id = ?",
-            )
-            .bind(format)
-            .bind(count as i64)
-            .bind(db::now())
-            .bind(id)
-            .execute(&state.db)
-            .await
+async fn seed_refresh(pool: &sqlx::SqlitePool) -> Result<(),sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if sqlx::query("INSERT OR IGNORE INTO settings(key,value) VALUES ('store_screenshots_v1','1')")
+        .execute(&mut *tx).await?.rows_affected() == 1 {
+        sqlx::query("UPDATE store_sources SET retry_at=0 WHERE retry_at IS NULL AND created_at<?")
+            .bind(db::now()-20).execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
+async fn sync_source(state: &AppState,id: i64) {
+    let Ok(_guard) = state.lock_stack(&format!("__catalog_{id}")) else {return};
+    let Ok(source) = load_source(state,id).await else {return};
+    if let Err(err) = sqlx::query("UPDATE store_sources SET retry_at=? WHERE id=?")
+        .bind(db::now()+120).bind(id).execute(&state.db).await {
+        tracing::warn!(%err,"could not claim catalog refresh");
+        return;
+    }
+    if let Err(message) = fetch_and_index(state,&source).await {
+        tracing::warn!(source=id,%message,"catalog sync failed");
+        // Keep the last successful timestamp, index and bundled files together.
+        if let Err(err) = sqlx::query("UPDATE store_sources SET last_error=?,
+            retry_at=?+MIN(21600,60*(1 << MIN(failures,9))), failures=MIN(failures+1,10) WHERE id=?")
+            .bind(message).bind(db::now()).bind(id).execute(&state.db).await {
+            tracing::error!(%err,"cannot record catalog failure");
         }
-        Err(message) => {
-            tracing::warn!(source = id, error = %message, "catalog sync failed");
-            sqlx::query("UPDATE store_sources SET last_error = ?, last_synced_at = ? WHERE id = ?")
-                .bind(message)
-                .bind(db::now())
-                .bind(id)
-                .execute(&state.db)
-                .await
-        }
-    };
-    if let Err(err) = result {
-        tracing::error!(error = %err, "cannot record catalog sync result");
     }
 }
 
-async fn fetch_and_index(state: &AppState, source: &Source) -> Result<(Option<&'static str>, usize), String> {
+async fn fetch_and_index(state: &AppState, source: &Source) -> Result<(), String> {
     let store_dir = state.cfg.store_dir();
     tokio::fs::create_dir_all(&store_dir).await.map_err(|e| e.to_string())?;
-    let final_dir = store_dir.join(source.id.to_string());
-
+    let mut generation = "";
     let root = if source.url.starts_with("http://") || source.url.starts_with("https://") {
+        let active: String = sqlx::query_scalar("SELECT generation FROM store_sources WHERE id=?")
+            .bind(source.id).fetch_one(&state.db).await.map_err(|e|e.to_string())?;
+        generation = if active=="slot-a" {"slot-b"} else {"slot-a"};
         let archive = store_dir.join(format!("{}.zip.part", source.id));
-        download(state, &source.url, &archive).await?;
-        let staging = store_dir.join(format!("{}.new", source.id));
-        let (archive2, staging2) = (archive.clone(), staging.clone());
-        let extracted = tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_dir_all(&staging2);
-            catalog::extract_zip(&archive2, &staging2)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        tokio::fs::remove_file(&archive).await.ok();
-        extracted?;
-        let _ = tokio::fs::remove_dir_all(&final_dir).await;
-        tokio::fs::rename(&staging, &final_dir).await.map_err(|e| e.to_string())?;
-        final_dir
-    } else {
-        let path = PathBuf::from(&source.url);
-        if !path.is_dir() {
-            return Err(format!("{} is not a folder on this server", path.display()));
+        let staging = store_dir.join(source.id.to_string()).join(generation);
+        if staging.exists() {
+            tokio::fs::remove_dir_all(&staging).await.map_err(|e|e.to_string())?;
         }
+        let result = download(state,&source.url,&archive).await;
+        if let Err(err) = result {
+            let _=tokio::fs::remove_file(&archive).await;
+            return Err(err)
+        }
+        let (zip,dest)=(archive.clone(),staging.clone());
+        let extracted = tokio::task::spawn_blocking(move || catalog::extract_zip(&zip,&dest))
+            .await.map_err(|e|e.to_string())?;
+        let _=tokio::fs::remove_file(archive).await;
+        extracted?;
+        staging
+    } else {
+        let path=PathBuf::from(&source.url);
+        if !path.is_dir() {return Err(format!("{} is not a folder on this server",path.display()))}
         path
     };
-
     let scanned = tokio::task::spawn_blocking(move || catalog::scan(&root))
-        .await
-        .map_err(|e| e.to_string())?;
+        .await.map_err(|e|e.to_string())?;
     if scanned.apps.is_empty() {
         return Err("no CasaOS or Runtipi apps were found in this catalog".into());
     }
-
-    let now = db::now();
-    let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
-    sqlx::query("DELETE FROM store_apps WHERE source_id = ?")
-        .bind(source.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    let now=db::now();
+    let mut tx=state.db.begin().await.map_err(|e|e.to_string())?;
+    let changed = sqlx::query("UPDATE store_sources SET generation=?,format=?,app_count=?,last_synced_at=?,
+            last_error=NULL,retry_at=NULL,failures=0 WHERE id=?")
+        .bind(generation).bind(scanned.format).bind(scanned.apps.len() as i64).bind(now).bind(source.id)
+        .execute(&mut *tx).await.map_err(|e|e.to_string())?;
+    if changed.rows_affected() == 0 {return Err("catalog removed during refresh".into())}
+    sqlx::query("DELETE FROM store_apps WHERE source_id=?").bind(source.id)
+        .execute(&mut *tx).await.map_err(|e|e.to_string())?;
     for app in &scanned.apps {
-        insert_app(&mut tx, source.id, app, now).await.map_err(|e| e.to_string())?;
+        insert_app(&mut tx,source.id,app,now).await.map_err(|e|e.to_string())?;
     }
-    tx.commit().await.map_err(|e| e.to_string())?;
-    if !scanned.skipped.is_empty() {
-        tracing::info!(source = source.id, skipped = scanned.skipped.len(), "some catalog apps were skipped");
-    }
-    Ok((scanned.format, scanned.apps.len()))
+    tx.commit().await.map_err(|e|e.to_string())
 }
 
 async fn download(state: &AppState, url: &str, dest: &std::path::Path) -> Result<(), String> {
     let response = state
         .http
         .get(url)
+        .timeout(std::time::Duration::from_secs(45))
         .send()
         .await
         .map_err(|e| format!("download failed: {e}"))?;
@@ -261,6 +250,7 @@ async fn download(state: &AppState, url: &str, dest: &std::path::Path) -> Result
         if total > MAX_CATALOG_DOWNLOAD {
             return Err("the catalog archive is larger than 300 MB".into());
         }
+        feather_core::durable::reserve(dest,chunk.len() as u64).map_err(|e|e.to_string())?;
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
     }
     file.flush().await.map_err(|e| e.to_string())?;
@@ -471,7 +461,9 @@ pub async fn icon(
 ) -> ApiResult<Response> {
     let row = load_app(&state, source, &app_id).await?;
     let relative = row.icon_file.ok_or(AppError::NotFound)?;
-    let base = state.cfg.store_dir().join(source.to_string());
+    let generation: String = sqlx::query_scalar("SELECT generation FROM store_sources WHERE id=?")
+        .bind(source).fetch_one(&state.db).await?;
+    let base = state.cfg.store_dir().join(source.to_string()).join(generation);
     let path = base.join(&relative);
     if relative.contains("..") || !path.starts_with(&base) {
         return Err(AppError::NotFound);
@@ -770,9 +762,10 @@ pub async fn install(
 
     let loc: StackLocation = stacks::managed_location(&state, &name);
     let _guard = state.lock_stack(&name)?;
+    feather_core::volumes::require(std::path::Path::new(&app_data),false)?;
     stacks::write_compose(&loc, &text).await?;
     if !env.is_empty() {
-        tokio::fs::write(loc.dir.join(".env"), stacks::render_env_file(&env)?).await?;
+        feather_core::durable::replace(&loc.dir.join(".env"),stacks::render_env_file(&env)?.as_bytes()).await?;
     }
     tokio::fs::create_dir_all(&app_data).await.ok();
     db::audit(

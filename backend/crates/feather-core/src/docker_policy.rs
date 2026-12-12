@@ -38,6 +38,7 @@ pub fn allow_docker_request(method: &str, raw_path: &str) -> Result<(), &'static
 
     let allowed = match (method, norm) {
         ("GET", p) if p.starts_with("/distribution/") && p.ends_with("/json") => true,
+        ("HEAD","/_ping") => true,
         ("GET", "/_ping" | "/version" | "/info" | "/events" | "/system/df") => true,
         ("GET" | "POST" | "DELETE", p)
             if p.starts_with("/containers")

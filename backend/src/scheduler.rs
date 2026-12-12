@@ -78,7 +78,14 @@ async fn run_cycle(state: &AppState) {
         if let Err(err) = schedule_drills(state, now).await {
             tracing::warn!(%err, "restore drill scheduler failed");
         }
-        evaluate_ha_replications(state, now).await;
+        // Network stalls must never hold up local backup or maintenance ticks.
+        if let Ok(guard) = state.lock_stack("__scheduled_peers") {
+            let worker = state.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                evaluate_ha_replications(&worker, now).await;
+            });
+        }
     }
 }
 
@@ -154,6 +161,10 @@ async fn evaluate_flows(state: &AppState, now: i64) {
             continue;
         }
 
+        let claim = sqlx::query("UPDATE flow_rules SET last_run_at=?, last_status='failed',
+            last_output='Interrupted before completion' WHERE id=? AND enabled=1 AND last_run_at IS ?")
+            .bind(now).bind(id).bind(last_run_at).execute(&state.db).await;
+        if !claim.is_ok_and(|r| r.rows_affected()==1) { continue; }
         let (status, output) = match action_kind.as_str() {
             "event_log" | "doctor_diagnose" => {
                 emit_event(

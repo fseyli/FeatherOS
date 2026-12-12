@@ -50,6 +50,7 @@ pub fn validate_target(kind: &str, target: &str) -> Result<(), CoreError> {
     }
     match kind {
         "local" | "usb" => {
+            crate::volumes::require(Path::new(t),false).map_err(|e| CoreError::unavailable(e.to_string()))?;
             if !t.starts_with('/') || t.split('/').any(|p| p == "..") {
                 return Err(CoreError::bad("local/USB target must be an absolute path without `..`"));
             }
@@ -122,7 +123,7 @@ async fn save_keyfile(state_dir: &Path, key_id: &str, password: &str) -> Result<
             .await
             .map_err(|e| CoreError::internal(format!("create backup-keys dir: {e}")))?;
     }
-    tokio::fs::write(&path, format!("{password}\n"))
+    crate::durable::replace(&path, format!("{password}\n").as_bytes())
         .await
         .map_err(|e| CoreError::internal(format!("write keyfile: {e}")))?;
     #[cfg(unix)]
@@ -239,6 +240,7 @@ pub async fn restore_snapshot_stream(
 
 async fn create_restore_target(target: &str) -> Result<String, CoreError> {
     let folder = Path::new(target);
+    crate::volumes::require(folder,false).map_err(|e|CoreError::unavailable(e.to_string()))?;
     let valid = target.starts_with("/DATA/") && target.split('/').skip(1)
         .all(|part| !part.is_empty() && part != "." && part != "..");
     if !valid {

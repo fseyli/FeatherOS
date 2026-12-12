@@ -1,11 +1,13 @@
 [Unit]
 Description=Feather OS agent (policy-checked system operations for the web service)
 Documentation=https://github.com/featheros/feather-os
-After=local-fs.target
+After=local-fs.target zfs-mount.service
+Before=docker.service smbd.service nfs-server.service
 Before=featheros.service
 
 [Service]
 Type=simple
+ExecStartPre=/usr/local/bin/feather-agent --guard-storage
 ExecStart=/usr/local/bin/feather-agent --config /etc/featheros/config.toml --group feather
 Restart=always
 RestartSec=2

@@ -356,6 +356,21 @@ pub async fn protection(_user: AuthUser, State(state): State<AppState>) -> ApiRe
 #[cfg(test)]
 mod tests {
     #[test]
+    fn evacuation_needs_positive_independent_health_evidence() {
+        let mut devices = feather_core::disks::parse_lsblk(r#"{"blockdevices":[
+            {"type":"disk","name":"sda","path":"/dev/sda","size":9999,"serial":"A"},
+            {"type":"disk","name":"sdb","path":"/dev/sdb","size":9999,"serial":"B"}]}"#).unwrap();
+        let mut dest=devices.pop().unwrap();
+        let bad=devices.pop().unwrap();
+        assert!(!safe_target(&bad,&dest));
+        dest.smart=feather_core::disks::parse_smart(r#"{"smart_status":{"passed":true}}"#);
+        assert!(safe_target(&bad,&dest));
+        assert!(!safe_target(&dest,&dest));
+        dest.smart.as_mut().unwrap().pending_sectors=Some(1);
+        assert!(!safe_target(&bad,&dest));
+    }
+
+    #[test]
     fn same_disk_unknown_and_duplicate_repositories_add_no_copies() {
         let row = |id: &str, dst: &[&str]| (id.to_string(),false,serde_json::json!({
             "paths":["/DATA/Photos"], "sourceDisks":{"/DATA/Photos/Family":["a"]},"disks":dst
@@ -576,6 +591,31 @@ fn disk_failing(s: &feather_core::disks::SmartSummary) -> bool {
     s.health == "failing" || s.health == "warning" || s.passed == Some(false) || s.pending_sectors.unwrap_or(0) > 0 || s.reallocated_sectors.unwrap_or(0) > 8
 }
 
+fn owns(disk:&feather_core::disks::Disk, device:&str) -> bool {
+    disk.path==device || disk.partitions.iter().any(|p| p.path==device)
+}
+
+fn safe_target(bad:&feather_core::disks::Disk, dest:&feather_core::disks::Disk) -> bool {
+    dest.path != bad.path && (dest.serial.is_none() || dest.serial!=bad.serial)
+        && dest.pool.is_none()
+        && dest.smart.as_ref().is_some_and(|s| s.health=="good" && s.passed==Some(true) && !disk_failing(s))
+}
+
+pub(super) async fn allow_scrub(state:&AppState,pool:&str) -> ApiResult<()> {
+    let active:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs
+        WHERE kind='backup.evacuate' AND state='running')").fetch_one(&state.db).await?;
+    let statuses=crate::zfs::parse_pool_status(&sys::run_ok("zpool",["status","-P"],sys::SHORT).await?);
+    if active || !statuses.iter().any(|s|s.name==pool && s.state=="ONLINE" && !s.scrubbing()) {
+        return Err(crate::error::AppError::Conflict("Storage maintenance is already active or the pool is degraded".into()))
+    }
+    for disk in super::storage::read_disks().await?.iter().filter(|d|d.pool.as_deref()==Some(pool)) {
+        if super::storage::read_smart(state,&disk.path,true).await.as_ref().is_some_and(disk_failing) {
+            return Err(crate::error::AppError::Conflict("A pool disk needs recovery before scrubbing".into()))
+        }
+    }
+    Ok(())
+}
+
 /// Every 6 hours: when a disk starts failing, back up the irreplaceable
 /// folders on it right away and raise a critical alert that says which data
 /// is safe elsewhere and which isn't.
@@ -583,22 +623,28 @@ pub fn spawn_disk_evacuation(state: AppState) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
         loop {
-            let _ = evacuate_once(&state).await;
+            if let Err(err)=evacuate_once(&state).await {
+                tracing::warn!(%err,"could not complete disk health check");
+            }
             tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
         }
     });
 }
 
 async fn evacuate_once(state: &AppState) -> ApiResult<()> {
-    let disks = super::storage::read_disks().await?;
+    let _guard = state.lock_stack("__disk_maintenance")?;
+    let mut disks = super::storage::read_disks().await?;
+    for disk in &mut disks {
+        disk.smart = super::storage::read_smart(state, &disk.path, true).await;
+    }
     let root = state.cfg.files_root.clone();
     let gallery = gallery_folders(state).await;
     let marks = marks(state).await;
     let r = root.clone();
     let folders = tokio::task::spawn_blocking(move || measured_folders(&r)).await.unwrap_or_default();
-    for disk in disks {
-        let Some(smart) = super::storage::read_smart(state, &disk.path, false).await else { continue };
-        if !disk_failing(&smart) {
+    for disk in &disks {
+        let Some(smart) = &disk.smart else {continue};
+        if !disk_failing(smart) {
             continue;
         }
         let key = format!("evacuated:{}", disk.serial.clone().unwrap_or_else(|| disk.path.clone()));
@@ -622,25 +668,48 @@ async fn evacuate_once(state: &AppState) -> ApiResult<()> {
             })
             .cloned()
             .collect();
-        let jobs: Vec<(i64, String)> = sqlx::query_as("SELECT id, source_paths FROM backup_jobs WHERE enabled = 1").fetch_all(&state.db).await?;
+        let jobs: Vec<(i64,String,String)> = sqlx::query_as(
+            "SELECT d.id,d.target,j.source_paths FROM backup_jobs j JOIN backup_destinations d
+             ON d.id=j.destination_id WHERE j.enabled=1 AND d.kind IN ('local','usb') ORDER BY d.id")
+            .fetch_all(&state.db).await?;
         let mut started = Vec::new();
         let mut uncovered = Vec::new();
-        for f in &on_disk {
-            let abs = root.join(f.trim_start_matches('/'));
-            let covering: Vec<i64> = jobs
-                .iter()
-                .filter(|(_, src)| {
-                    serde_json::from_str::<Vec<String>>(src).unwrap_or_default().iter().any(|s| abs.starts_with(s.trim_end_matches('/')))
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            if covering.is_empty() {
-                uncovered.push(f.clone());
+        let mut plan = std::collections::BTreeMap::<i64,(u64,Vec<String>)>::new();
+        for folder in &on_disk {
+            let path=root.join(folder.trim_start_matches('/'));
+            let measured=path.clone();
+            let size=tokio::task::spawn_blocking(move||folder_size(&measured).0).await
+                .map_err(|e|crate::error::AppError::Internal(e.into()))?;
+            let mut covered=false;
+            for (id,repo,paths) in &jobs {
+                let sources=serde_json::from_str::<Vec<String>>(paths).unwrap_or_default();
+                if !sources.iter().any(|s|path.starts_with(s)) { continue }
+                let Ok(target)=std::fs::canonicalize(repo) else {continue};
+                if target!=Path::new(repo) || target.starts_with(&path) {continue}
+                let Some(device)=mount_source(&target) else {continue};
+                let Some(dest)=disks.iter().find(|d|owns(d,&device)) else {continue};
+                if !safe_target(disk,dest) {continue}
+                let required=plan.get(id).map_or(0,|p|p.0).saturating_add(size);
+                if feather_core::durable::reserve(&target,required).is_err() {continue}
+                let group=plan.entry(*id).or_default();
+                group.0=required;
+                group.1.push(path.to_string_lossy().into_owned());
+                covered=true;
+                break;
             }
-            for id in covering {
-                if !started.contains(&id) && super::backups::start_backup(state, id, "feather", false).await.is_ok() {
-                    started.push(id);
-                }
+            if !covered { uncovered.push(folder.clone()); }
+        }
+        if !plan.is_empty() && let Some(pool)=&disk.pool {
+            let statuses=sys::run_ok("zpool",["status","-P"],sys::SHORT).await?;
+            if crate::zfs::parse_pool_status(&statuses).iter().any(|s|s.name==*pool &&
+                s.scan.as_deref().is_some_and(|line|line.starts_with("scrub in progress"))) {
+                sys::run_ok("zpool",["scrub","-s",pool],sys::SHORT).await?;
+            }
+        }
+        for (id,(_,paths)) in plan {
+            match super::backups::evacuate(state,id,paths.clone()).await {
+                Ok(job)=>started.push(job),
+                Err(_)=>uncovered.extend(paths),
             }
         }
         let name = disk.model.clone().unwrap_or_else(|| disk.name.clone());
@@ -658,7 +727,9 @@ async fn evacuate_once(state: &AppState) -> ApiResult<()> {
         }
         let severity = if uncovered.is_empty() { "warning" } else { "critical" };
         super::pulse::emit_event(state, severity, "storage", &format!("Disk {name} is failing"), Some(&detail), 86_400).await;
-        setting_set(&state.db, &key, &db::now().to_string()).await?;
+        if uncovered.is_empty() && started.is_empty() {
+            setting_set(&state.db, &key, &db::now().to_string()).await?;
+        }
     }
     Ok(())
 }

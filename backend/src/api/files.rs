@@ -61,6 +61,7 @@ impl Root {
         if !real.starts_with(&self.0) {
             return Err(AppError::Forbidden("that location is outside the file manager".into()));
         }
+        feather_core::volumes::require(&real,false)?;
         Ok(real)
     }
 
@@ -71,6 +72,7 @@ impl Root {
         if !dir.is_dir() {
             return Err(AppError::BadRequest("the destination is not a folder".into()));
         }
+        feather_core::volumes::require(&dir.join(name),false)?;
         Ok(dir.join(name))
     }
 
@@ -592,6 +594,7 @@ pub async fn upload_chunk(
     let total = q.total.ok_or_else(|| AppError::BadRequest("total size is required".into()))?;
     let root = Root::open(&state)?;
     let target = root.child(&q.path, q.name.trim())?;
+    let _guard = state.lock_stack(&format!("__sync_{}", target.display()))?;
     let (received, finished) = append_chunk(&target, q.offset, total, &body).await?;
     if let Some(final_path) = finished {
         db::audit(&state.db, Some(&user.username), "files.upload", Some(&root.to_virtual(&final_path)), None).await;
@@ -609,12 +612,16 @@ pub(crate) async fn append_chunk(target: &Path, offset: u64, total: u64, body: &
     if offset != current {
         return Err(AppError::Conflict(format!("expected offset {current}")));
     }
-    if offset + body.len() as u64 > total {
+    if offset > total || body.len() as u64 > total - offset {
         return Err(AppError::BadRequest("chunk goes past the declared size".into()));
     }
+    feather_core::durable::reserve(target, body.len() as u64)?;
     let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&partial).await?;
     file.write_all(body).await?;
     file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    if offset == 0 { feather_core::durable::sync_dir(target.parent().unwrap()).await?; }
     let received = offset + body.len() as u64;
     if received < total {
         return Ok((received, None));
@@ -622,6 +629,7 @@ pub(crate) async fn append_chunk(target: &Path, offset: u64, total: u64, body: &
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let final_path = if target.exists() { unique_path(target.parent().unwrap_or(target), &name) } else { target.to_path_buf() };
     tokio::fs::rename(&partial, &final_path).await?;
+    feather_core::durable::sync_dir(final_path.parent().unwrap()).await?;
     Ok((received, Some(final_path)))
 }
 

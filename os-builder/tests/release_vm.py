@@ -191,6 +191,28 @@ def check_tools(guest):
     """)
 
 
+def pending_write(guest, name):
+    # Accept a file through the daemon, then leave a durable job claim in flight.
+    response = guest.run("/usr/bin/curl", "-fsS", "-b", "/run/feather-test.cookies",
+                         "-X", "PUT", "--data-binary", "complete",
+                         f"http://127.0.0.1:8080/api/v1/files/upload?path=/Documents&name={name}&total=8")
+    assert json.loads(response)["done"]
+    guest.run("/usr/bin/python3", "-c", """
+import sqlite3, sys
+with sqlite3.connect('file:/var/lib/featheros/feather.db?mode=rw', uri=True) as db:
+    db.execute("INSERT INTO jobs(id,kind,title,state,created_at) VALUES(?,'test','fixture','running',unixepoch())", (sys.argv[1],))
+""", name)
+
+
+def check_write(guest, name):
+    assert guest.run("/usr/bin/cat", "/DATA/Documents/" + name) == "complete"
+    assert guest.run("/usr/bin/python3", "-c", """
+import sqlite3, sys
+with sqlite3.connect('file:/var/lib/featheros/feather.db?mode=ro', uri=True) as db:
+    print(db.execute("SELECT state FROM jobs WHERE id=?", (sys.argv[1],)).fetchone()[0])
+""", name) == "interrupted"
+
+
 def verify(image, bundle, work):
     for src, dest in [("OVMF_CODE_4M.fd", "code.fd"), ("OVMF_VARS_4M.fd", "vars.fd")]:
         shutil.copyfile(Path("/usr/share/OVMF") / src, work / dest)
@@ -206,6 +228,7 @@ def verify(image, bundle, work):
         check_tools(guest)
         assert "docker" not in guest.run("/usr/bin/id", "-nG", "feather").split()
         guest.run("/bin/sh", "-ec", "printf feather-release-test > /DATA/persistence-test; sync")
+        pending_write(guest, "ups-shutdown")
         # Graceful shutdown ensures this is a separate reboot/login test.
         guest.start("/usr/bin/systemctl", "poweroff")
         guest.process.wait(timeout=120)
@@ -213,6 +236,7 @@ def verify(image, bundle, work):
     with boot(work) as guest:
         login(guest, password, "A")
         assert guest.run("/usr/bin/sha256sum", "/DATA/persistence-test").startswith(digest)
+        check_write(guest, "ups-shutdown")
         check_backup(guest,password,digest)
         serve_dir = work / "bundle"
         serve_dir.mkdir()
@@ -240,6 +264,7 @@ def verify(image, bundle, work):
     with boot(work) as guest:
         login(guest, password, "B")
         assert guest.run("/usr/bin/sha256sum", "/DATA/persistence-test").startswith(digest)
+        pending_write(guest, "power-cut")
         def written():
             return int(guest.run("/usr/bin/cat", "/sys/class/block/vda2/stat").split()[6])
         before = written()
@@ -250,6 +275,7 @@ def verify(image, bundle, work):
     with boot(work) as guest:
         login(guest, password, "B")
         assert guest.run("/usr/bin/sha256sum", "/DATA/persistence-test").startswith(digest)
+        check_write(guest, "power-cut")
         # An unacknowledged trial slot must be skipped on the next boot.
         guest.run("/usr/bin/grub-editenv", "/efi/EFI/feather/grubenv", "set", "ORDER=A B", "A_OK=1", "A_TRY=1")
         guest.run("/usr/bin/sync")

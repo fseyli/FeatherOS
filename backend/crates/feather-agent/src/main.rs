@@ -22,6 +22,10 @@ async fn main() -> anyhow::Result<()> {
         println!("feather-agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("--guard-storage") {
+        feather_core::volumes::refresh(true).await?;
+        return Ok(());
+    }
     server::run(server::Options::from_args()?).await
 }
 

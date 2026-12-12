@@ -223,6 +223,8 @@ pub async fn apply_fix(
             if !zfs::valid_pool_name(pool) {
                 return Err(AppError::BadRequest("invalid ZFS pool name".into()));
             }
+            let _guard = state.lock_stack("__disk_maintenance")?;
+            super::insights::allow_scrub(&state,pool).await?;
             match sys::run("zpool", ["scrub", pool], None, sys::SHORT).await {
                 Ok(out) if out.success() => Ok(format!("Started ZFS scrub on `{pool}`.")),
                 Ok(out) => Err(format!("zpool scrub failed: {}", out.error_text())),

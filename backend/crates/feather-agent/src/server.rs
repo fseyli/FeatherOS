@@ -78,6 +78,18 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     let share_root = shared.files_root.unwrap_or_else(|| PathBuf::from("/DATA"));
     std::fs::create_dir_all(&opts.state_dir)?;
     std::fs::set_permissions(&opts.state_dir, std::fs::Permissions::from_mode(0o700))?;
+    if opts.state_dir == std::path::Path::new("/var/lib/feather-agent") {
+        std::fs::create_dir_all("/run/feather")?;
+        feather_core::volumes::refresh(false).await?;
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                if let Err(err) = feather_core::volumes::refresh(false).await {
+                    tracing::warn!(%err,"volume check failed");
+                }
+            }
+        });
+    }
     let ctx = Context::host(share_root, opts.state_dir.clone());
 
     let peers = Arc::new(Peers { uid: lookup_id("/etc/passwd", &opts.group), gid: lookup_id("/etc/group", &opts.group) });

@@ -403,7 +403,7 @@ async fn health() -> Json<Value> {
 #[openapi(
     info(
         title = "Feather OS API",
-        version = "0.3.0",
+        version = "0.4.0",
         description = "Versioned API of the Feather OS server daemon (web desktop, CLI, and Feather Windows/Android companion clients)."
     ),
     paths(

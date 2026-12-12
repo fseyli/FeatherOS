@@ -21,7 +21,7 @@ BINARY=""
 MANAGE_NETWORK=0
 IMAGE_MODE=0
 WITH_TAILSCALE=1
-FEATHER_VERSION="0.3.0"
+FEATHER_VERSION="0.4.0"
 
 log()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }

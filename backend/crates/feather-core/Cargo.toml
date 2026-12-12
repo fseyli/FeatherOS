@@ -1,12 +1,13 @@
 [package]
 name = "feather-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Feather OS shared core: agent protocol, command policy, config renderers"
 license = "MIT"
 
 [dependencies]
+libc = "0.2"
 sysinfo = "0.37"
 base64 = "0.22"
 portable-pty = "0.9"

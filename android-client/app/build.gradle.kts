@@ -11,8 +11,8 @@ android {
         applicationId = "dev.featheros.client"
         minSdk = 28
         targetSdk = 36
-        versionCode = 30099
-        versionName = "0.3.0"
+        versionCode = 40099
+        versionName = "0.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

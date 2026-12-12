@@ -95,6 +95,7 @@ fn validate(state: &AppState, share: &mut Share) -> ApiResult<()> {
         return Err(AppError::BadRequest("enable SMB, NFS or both".into()));
     }
     share.path = check_path(state, &share.path)?.to_string_lossy().into_owned();
+    feather_core::volumes::require(std::path::Path::new(&share.path),false)?;
     if share.path.contains(['\n', '"']) {
         return Err(AppError::BadRequest("the folder path contains unsupported characters".into()));
     }
@@ -123,6 +124,30 @@ fn validate(state: &AppState, share: &mut Share) -> ApiResult<()> {
 /// installing them.
 pub(crate) async fn apply_all(state: &AppState) -> ApiResult<Vec<String>> {
     apply(state).await
+}
+
+/// Regenerate exports on restart and when a missing dependency returns.
+/// The agent independently checks the mount before publishing each share.
+pub(crate) fn watch_mounts(state: AppState) {
+    tokio::spawn(async move {
+        let mut previous = None;
+        loop {
+            if let Ok(shares) = all_shares(&state).await {
+                let blocked: Vec<_> = shares.iter().filter(|s| {
+                    feather_core::volumes::require(FsPath::new(&s.path), false).is_err()
+                }).map(|s| s.id).collect();
+                if shares.is_empty() {
+                    previous = Some(blocked);
+                } else if previous.as_ref() != Some(&blocked) {
+                    match apply(&state).await {
+                        Ok(_) => previous = Some(blocked),
+                        Err(err) => tracing::warn!(%err, "could not reconcile share mounts"),
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
 }
 
 async fn apply(state: &AppState) -> ApiResult<Vec<String>> {

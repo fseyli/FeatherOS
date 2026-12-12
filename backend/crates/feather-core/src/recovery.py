@@ -96,6 +96,8 @@ def consistent(sources, stage, repo):
                 if f.read(16) != b"SQLite format 3\x00":
                     continue
             dest = stage / f"{len(records)}.sqlite"
+            if shutil.disk_usage(stage).free < path.stat().st_size + (256 << 20):
+                raise OSError("insufficient export space")
             sqlite_copy(path, dest)
             records.append(dict(source=str(path), engine="sqlite", file=dest.name))
 
@@ -141,6 +143,10 @@ def backup(job, work, repo):
     for src in sources:
         if not src.is_absolute() or src.resolve(strict=True) != src or src.is_relative_to(repo):
             raise ValueError("invalid source or source inside repository")
+    if repo.is_absolute() and shutil.disk_usage(repo).free < 256 << 20:
+        raise OSError("insufficient backup headroom")
+    if shutil.disk_usage(work).free < 256 << 20:
+        raise OSError("insufficient state headroom")
     placement = coverage(sources, repo)
     stage = work / "exports"
     if stage.exists():

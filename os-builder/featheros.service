@@ -1,8 +1,8 @@
 [Unit]
 Description=Feather OS web service (web desktop and API on :8080 / :8443)
 Documentation=https://github.com/featheros/feather-os
-After=network-online.target docker.service feather-agent.service
-Wants=network-online.target feather-agent.service
+After=network.target feather-agent.service
+Wants=feather-agent.service docker.service
 
 [Service]
 Type=simple
