@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -205,7 +206,15 @@ def online():
 
 
 def offline():
-    assert list(Path("/sys/class/net").iterdir()) == [Path("/sys/class/net/lo")]
+    # sysfs can still show the host namespace. Query the network stack directly.
+    assert [name for _, name in socket.if_nameindex()] == ["lo"]
+    assert not run("ip", "route", "show", "default")
+    try:
+        socket.getaddrinfo("github.com", 443)
+    except socket.gaierror:
+        pass
+    else:
+        raise AssertionError("DNS is still available")
     assert cached()[0] == "Original"
     body = io.BytesIO()
     with wave.open(body, "wb") as wav:
