@@ -27,7 +27,7 @@ pub struct Inner {
     /// Latest telemetry sample; every WebSocket client subscribes to it.
     pub telemetry: watch::Receiver<Arc<Snapshot>>,
     /// Docker Engine client. `None` when the client could not be configured.
-    docker: Option<Docker>,
+    docker: std::sync::OnceLock<Docker>,
     /// HTTP client for downloading App Store catalogs.
     pub http: reqwest::Client,
     /// Stacks with a compose action in progress, so actions never overlap.
@@ -68,7 +68,7 @@ impl AppState {
             keys,
             login_guard: LoginGuard::default(),
             telemetry,
-            docker,
+            docker: docker.map(std::sync::OnceLock::from).unwrap_or_default(),
             http,
             busy_stacks: Mutex::new(HashSet::new()),
             smart_cache: Default::default(),
@@ -78,9 +78,13 @@ impl AppState {
         }))
     }
 
+    pub fn connect_docker(&self, client: Docker) {
+        let _ = self.docker.set(client);
+    }
+
     pub fn docker(&self) -> ApiResult<&Docker> {
         self.docker
-            .as_ref()
+            .get()
             .ok_or_else(|| AppError::Unavailable("Docker is not available on this server".into()))
     }
 

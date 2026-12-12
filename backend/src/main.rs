@@ -70,33 +70,12 @@ async fn main() -> anyhow::Result<()> {
     let keys = auth::load_or_create_keys(&cfg.data_dir)?;
     let telemetry =
         api::telemetry::spawn_sampler(Duration::from_millis(cfg.telemetry_interval_ms));
-    let docker_conn = {
-        #[cfg(unix)]
-        {
-            if matches!(sys::agent()?, feather_core::client::AgentClient::Embedded(_)) {
-                bollard::Docker::connect_with_local_defaults()
-            } else {
-                bollard::Docker::connect_with_unix("/run/feather/docker-proxy.sock",120,bollard::API_DEFAULT_VERSION)
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            bollard::Docker::connect_with_local_defaults()
-        }
-    };
-    let docker = match docker_conn {
-        Ok(docker) => {
-            match tokio::time::timeout(Duration::from_secs(3),docker.version()).await {
-                Ok(Ok(v)) => tracing::info!(version = v.version.as_deref().unwrap_or("?"), "connected to Docker"),
-                Ok(Err(err)) => tracing::warn!(error = %err, "Docker is not reachable yet; app features wait for it"),
-                Err(_) => tracing::warn!("Docker startup check timed out"),
-            }
-            Some(docker)
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "cannot configure the Docker client");
-            None
-        }
+    let docker = match docker_client() {
+        Ok(client) => match tokio::time::timeout(Duration::from_secs(3), client.negotiate_version()).await {
+            Ok(Ok(client)) => Some(client),
+            _ => None,
+        },
+        Err(_) => None,
     };
     let http = reqwest::Client::builder()
         .user_agent(concat!("feather-os/", env!("CARGO_PKG_VERSION")))
@@ -110,6 +89,23 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = state::AppState::new(cfg.clone(), pool.clone(), keys, telemetry, docker, http);
+    if state.docker().is_err() {
+        tracing::warn!("Docker is not ready, retrying in the background");
+        let pending = state.clone();
+        tokio::spawn(async move {
+            let mut delay = 2;
+            loop {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                if let Ok(client) = docker_client()
+                    && let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(3), client.negotiate_version()).await
+                {
+                    pending.connect_docker(client);
+                    break;
+                }
+                delay = (delay * 2).min(60);
+            }
+        });
+    }
     match state.jobs.recover().await {
         Ok(0) => {}
         Ok(n) => tracing::warn!(jobs = n, "marked jobs from the previous run as interrupted"),
@@ -191,6 +187,24 @@ async fn main() -> anyhow::Result<()> {
     pool.close().await;
     tracing::info!("feather-daemon stopped");
     Ok(())
+}
+
+fn docker_client() -> anyhow::Result<bollard::Docker> {
+    let docker_conn = {
+        #[cfg(unix)]
+        {
+            if matches!(sys::agent()?, feather_core::client::AgentClient::Embedded(_)) {
+                bollard::Docker::connect_with_local_defaults()
+            } else {
+                bollard::Docker::connect_with_unix("/run/feather/docker-proxy.sock",120,bollard::API_DEFAULT_VERSION)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            bollard::Docker::connect_with_local_defaults()
+        }
+    };
+    Ok(docker_conn?)
 }
 
 async fn shutdown_signal() {
