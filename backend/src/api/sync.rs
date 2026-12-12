@@ -221,7 +221,8 @@ pub async fn check_delta(
         .fetch_all(&state.db).await?.into_iter().collect();
     let mut repairable = Vec::new();
     for rel in &missing_or_modified {
-        let path = format!("{prefix}/{rel}");
+        let clean = sanitize_rel_path(rel)?.to_string_lossy().replace('\\', "/");
+        let path = format!("{prefix}/{clean}");
         if !Path::new(&path).ancestors().any(|p| deleted.contains(p.to_string_lossy().as_ref()))
             && !tokio::fs::try_exists(root.join(path.trim_start_matches('/'))).await? {
             repairable.push(rel.clone());
@@ -329,6 +330,8 @@ pub struct ChunkQuery {
     sha256: Option<String>,
     mtime: Option<i64>,
     transfer_id: Option<String>,
+    #[serde(default)]
+    repair_only: bool,
 }
 
 pub(crate) async fn remember_deletion(state: &AppState, path: &str) -> ApiResult<()> {
@@ -386,6 +389,16 @@ pub async fn upload_chunk(
     }
     let guard = state.lock_stack(&format!("__sync_{}", dest.display()))?;
     let partial = chunk_partial(&dest, &q)?;
+    if q.repair_only {
+        let rel = sanitize_rel_path(&q.rel_path)?.to_string_lossy().replace('\\', "/");
+        let path = format!("/Backups/{}/{}/{rel}",q.device_id,q.target_folder);
+        let deleted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sync_deletions
+            WHERE path=? OR substr(?,1,length(path)+1)=path || '/')")
+            .bind(&path).bind(&path).fetch_one(&state.db).await?;
+        if deleted || tokio::fs::try_exists(&dest).await? {
+            return Err(AppError::Conflict("Server copy changed during reconciliation".into()));
+        }
+    }
     if total > i64::MAX as u64 || q.offset > total || body.len() as u64 > total - q.offset
         || (total != 0 && body.is_empty()) {
         return Err(AppError::BadRequest("invalid chunk range".into()));
@@ -398,9 +411,6 @@ pub async fn upload_chunk(
     }
     if q.offset != current {
         return Err(AppError::Conflict(format!("expected offset {current}")));
-    }
-    if q.offset + body.len() as u64 > total {
-        return Err(AppError::BadRequest("chunk goes past the declared size".into()));
     }
     let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&partial).await?;
     file.write_all(&body).await?;
@@ -418,9 +428,19 @@ pub async fn upload_chunk(
         let _guard = guard;
         let actual = sha256_path(&p)?;
         if expected.trim().is_empty() || actual.eq_ignore_ascii_case(expected.trim()) {
-            std::fs::rename(&p, &d)?;
+            if q.repair_only {
+                // Publish only if the target is still absent.
+                std::fs::hard_link(&p, &d)?;
+                std::fs::remove_file(&p)?;
+            } else {
+                std::fs::rename(&p, &d)?;
+            }
             if let Some(t) = mtime {
                 set_mtime(&d, t);
+            }
+            #[cfg(unix)]
+            if let Some(dir) = d.parent() {
+                std::fs::File::open(dir)?.sync_all()?;
             }
         } else {
             let _ = std::fs::remove_file(&p);

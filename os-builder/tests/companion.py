@@ -88,6 +88,24 @@ def test(tmp):
         check = api("sync/check", dict(deviceId="phone", targetFolder="Camera",
                     files=[dict(relPath=name, size=1) for name in ["deleted", "lost"]]))
         assert check["repairable"] == ["lost"], check
+        def send(name, expect, digest=None):
+            params = dict(deviceId="phone",targetFolder="Camera",relPath=name,total=1,repairOnly="true",
+                          sha256=digest or hashlib.sha256(b"x").hexdigest())
+            req = urllib.request.Request(base+"/api/v1/sync/chunk?"+urllib.parse.urlencode(params),
+                                         b"x",headers,method="PUT")
+            try:
+                with urllib.request.urlopen(req) as response:
+                    assert response.status == expect
+            except urllib.error.HTTPError as error:
+                assert error.code == expect, error.code
+        send("deleted",409)
+        assert not (camera/"deleted").exists()
+        send("lost",400,"0"*64)
+        assert not (camera/"lost").exists()
+        send("lost",200)
+        (camera/"lost").write_bytes(b"edited")
+        send("lost",409)
+        assert (camera/"lost").read_bytes() == b"edited"
     with server(conf, port):
         assert json.load(urllib.request.urlopen(urllib.request.Request(chunk, headers=headers)))["received"] == 8*MIB
         # An exclusive Windows handle makes this source genuinely unreadable.

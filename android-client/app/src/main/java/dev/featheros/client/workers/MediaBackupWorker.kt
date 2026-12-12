@@ -176,6 +176,7 @@ class MediaBackupWorker(
                                 size = m.size,
                                 mtime = m.mtime,
                                 start = partial[m.relPath] ?: 0L,
+                                repairOnly = m.relPath in repairs,
                                 open = { applicationContext.contentResolver.openInputStream(m.uri) },
                             )
                             if (res.isSuccess) {

@@ -108,7 +108,7 @@ pub enum Op {
         target_dir: String,
         is_drill: bool,
         #[serde(default)]
-        cursor: u64,
+        cursor: Option<u64>,
     },
     /// Probe live RAPL CPU package power, battery power, and NUT UPS status (M6).
     PowerSensorsProbe,

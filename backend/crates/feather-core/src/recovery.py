@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import sqlite3
 import stat
@@ -33,7 +34,8 @@ def physical(path):
             entry = entry.parent
         children = list((entry / "slaves").iterdir())
         if children:
-            return set().union(*(leaves(child) for child in children))
+            groups = [leaves(child) for child in children]
+            return set().union(*groups) if all(groups) else set()
         if "virtual" in entry.parts:
             return set()
         return {entry.name}
@@ -122,11 +124,24 @@ def consistent(sources, stage, repo):
     return records
 
 
+def coverage(sources, repo):
+    """Only count paths present at backup time. Match the server's folder map."""
+    roots = set(sources)
+    data = Path("/DATA")
+    if data in roots:
+        roots.update(p for p in data.iterdir() if p.is_dir() and not p.is_symlink())
+    for base in list(roots):
+        if base.parent == data and base.name.lower() == "backups" and base.is_dir():
+            roots.update(p for p in base.iterdir() if p.is_dir() and not p.is_symlink())
+    return {str(p): physical(p) for p in roots if not p.is_relative_to(repo)}
+
+
 def backup(job, work, repo):
     sources = sorted(set(map(Path, job["sources"])))
     for src in sources:
         if not src.is_absolute() or src.resolve(strict=True) != src or src.is_relative_to(repo):
             raise ValueError("invalid source or source inside repository")
+    placement = coverage(sources, repo)
     stage = work / "exports"
     if stage.exists():
         shutil.rmtree(stage)
@@ -138,6 +153,13 @@ def backup(job, work, repo):
             if any(c in str(repo) for c in "*?[\\"):
                 raise ValueError("cannot safely exclude nested repository")
             args.extend(["--exclude", str(repo)])
+        # An embedded agent may live inside the state tree. Never archive
+        # its repository passphrases beside the protected data.
+        private = work.parent.parent
+        if any(src.is_relative_to(private) for src in sources):
+            raise ValueError("private agent state cannot be a backup source")
+        if any(private.is_relative_to(src) for src in sources):
+            args.extend(["--exclude", str(private / "backup-keys")])
         if apps:
             args.append(str(stage))
         args.extend(map(str, sources))
@@ -157,7 +179,7 @@ def backup(job, work, repo):
         return dict(snapshot=saved["id"], paths=list(map(str, sources)),
                     apps=apps, retained=[s["id"] for s in snapshots],
                     bytes=summary["total_bytes_processed"],
-                    sourceDisks={str(path): physical(path) for path in sources},
+                    sourceDisks=placement,
                     disks=physical(repo) if repo.is_absolute() else [])
     finally:
         shutil.rmtree(stage)
@@ -168,11 +190,26 @@ def drill(job, work):
     # Keep the manifest off the heap, even for millions of files.
     with tempfile.TemporaryDirectory(dir=work) as tmp, tempfile.TemporaryFile(dir=work) as manifest:
         root = Path(tmp)
-        run("restic", "ls", "--json", snap, timeout=300, out=manifest)
         free = shutil.disk_usage(root).free
-        limit = min(512 << 20, free - max(256 << 20, free // 10))
-        if limit <= 0:
+        reserve = max(256 << 20, free // 10)
+        if free <= reserve:
             raise OSError("insufficient restore space")
+        if job["cursor"] is None:
+            # The existing on-demand drill still tests the entire snapshot.
+            info, = json.loads(run("restic", "snapshots", "--json", snap))
+            size = json.loads(run("restic", "stats", "--json", snap, timeout=300))["total_size"]
+            if not size or size > free - reserve:
+                raise OSError("insufficient full restore space or empty snapshot")
+            run("restic", "restore", snap, "--target", tmp, "--verify", timeout=7200)
+            return dict(snapshot=snap, paths=info["paths"], bytes=size, full=True)
+
+        def cap_manifest():
+            size = min(free - reserve, 2 << 30)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+        subprocess.run(["restic", "ls", "--json", snap], check=True, stdout=manifest,
+                       timeout=300, preexec_fn=cap_manifest)
+        limit = min(512 << 20, (shutil.disk_usage(root).free - reserve) // 2)
 
         def eligible():
             manifest.seek(0)
@@ -198,7 +235,16 @@ def drill(job, work):
             raise ValueError("restore does not match manifest")
         with file.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
-        return dict(snapshot=snap, paths=[path], bytes=chosen["size"], sha256=digest)
+        # Compare with the selected file in the exact immutable snapshot,
+        # independently of the restored path and its metadata.
+        with tempfile.TemporaryFile(dir=work) as expected:
+            if shutil.disk_usage(root).free < reserve + chosen["size"]:
+                raise OSError("insufficient verification space")
+            run("restic", "dump", snap, path, timeout=600, out=expected)
+            expected.seek(0)
+            if hashlib.file_digest(expected, "sha256").hexdigest() != digest:
+                raise ValueError("restored file digest mismatch")
+        return dict(snapshot=snap, paths=[path], bytes=chosen["size"], sha256=digest, full=False)
 
 
 def main(job):

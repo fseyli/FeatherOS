@@ -294,8 +294,9 @@ fn independent_copies(path: &Path, rows: &[(String,bool,String)]) -> (usize,bool
     let mut offsite = false;
     for (id,off,raw) in rows {
         let Ok(e) = serde_json::from_str::<Value>(raw) else {continue};
-        let Some(source) = e["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
-            .filter(|root| path.starts_with(root)).max_by_key(|root| root.len()) else { continue };
+        let Some(source) = path.to_str() else {continue};
+        if !e["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .any(|root| path.starts_with(root)) || e["sourceDisks"][source].is_null() {continue}
         if id.is_empty() || !repositories.insert(id) {continue}
         offsite |= off;
         let Some(src) = e["sourceDisks"][source].as_array() else {continue};
@@ -357,11 +358,12 @@ mod tests {
     #[test]
     fn same_disk_unknown_and_duplicate_repositories_add_no_copies() {
         let row = |id: &str, dst: &[&str]| (id.to_string(),false,serde_json::json!({
-            "paths":["/DATA/Photos"], "sourceDisks":{"/DATA/Photos":["a"]},"disks":dst
+            "paths":["/DATA/Photos"], "sourceDisks":{"/DATA/Photos/Family":["a"]},"disks":dst
         }).to_string());
         let rows = vec![row("one",&["b"]),row("one",&["c"]),row("two",&["b"]),
                         row("three",&["a"]),row("other",&[]),row("four",&["d"])];
         assert_eq!(super::independent_copies(std::path::Path::new("/DATA/Photos/Family"),&rows),(3,false));
+        assert_eq!(super::independent_copies(std::path::Path::new("/DATA/Photos/New"),&rows),(1,false));
         assert_eq!(super::independent_copies(std::path::Path::new("/DATA/Photos2"),&rows),(1,false));
     }
 

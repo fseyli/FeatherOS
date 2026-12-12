@@ -19,10 +19,12 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
       - run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 os-builder/tests/recovery.py create
+      - name: Preserve the private test repository layout
+        run: sudo tar -C fixture -cf - . > household.tar
       - uses: actions/upload-artifact@v4
         with:
           name: synthetic-household
-          path: fixture
+          path: household.tar
           retention-days: 1
           if-no-files-found: error
   replacement:
@@ -34,6 +36,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: synthetic-household
-          path: fixture
+      - run: mkdir fixture && tar -C fixture -xf household.tar
       - run: sudo apt-get update && sudo apt-get install -y restic python3-argon2 python3-cryptography
       - run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 os-builder/tests/recovery.py recover

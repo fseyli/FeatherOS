@@ -206,12 +206,13 @@ class FeatherApiClient(
         size: Long,
         mtime: Long,
         start: Long,
+        repairOnly: Boolean = false,
         open: () -> InputStream?,
         onBytes: (Long) -> Unit = {},
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
-            val base = "${baseUrl.trimEnd('/')}/api/v1/sync/chunk?deviceId=${enc(deviceId)}&targetFolder=${enc(targetFolder)}&relPath=${enc(relPath)}"
+            val base = "${baseUrl.trimEnd('/')}/api/v1/sync/chunk?deviceId=${enc(deviceId)}&targetFolder=${enc(targetFolder)}&relPath=${enc(relPath)}&repairOnly=$repairOnly"
             var from = if (start in 1 until size) start else 0L
             var restarted = false
             while (true) {

@@ -632,7 +632,7 @@ pub(crate) async fn schedule_drills(state: &AppState, now: i64) -> Result<(), sq
         let Ok(guard) = state.lock_stack(&format!("__backup_dest_{id}")) else { continue };
         let Some(cursor) = claim_drill(&state.db,id,now).await? else { continue };
         let op = Op::BackupRestore { key_id,kind,target,snapshot_id,target_dir:String::new(),
-            is_drill:true,cursor:cursor as u64 };
+            is_drill:true,cursor:Some(cursor as u64) };
         let events = run_agent_backup(state.clone(),op,None,Some(id),"drill",guard);
         if let Err(err) = state.jobs.start("backup.drill",&format!("Restore drill: {name}"),
             None,Some("scheduler"),events).await {
@@ -667,7 +667,7 @@ pub async fn drill_destination(
         snapshot_id: "latest".into(),
         target_dir: String::new(),
         is_drill: true,
-        cursor: 0,
+        cursor: None,
     };
     Ok(stream_backup_op(
         upgrade,
@@ -734,7 +734,7 @@ pub async fn restore_snapshot(
         snapshot_id: q.snapshot,
         target_dir: q.target,
         is_drill: false,
-        cursor: 0,
+        cursor: None,
     };
     Ok(stream_backup_op(
         upgrade,
@@ -857,7 +857,7 @@ fn run_agent_backup(
         if matches!(run_kind, "backup" | "drill") && exit_code == 0 &&
             (snapshot.is_none() || repository.is_none() || evidence["paths"].as_array().is_none_or(Vec::is_empty)
                 || (run_kind == "backup" && !retained.is_array())
-                || (run_kind == "drill" && !evidence["sha256"].is_string())) {
+                || (run_kind == "drill" && evidence["full"] != true && !evidence["sha256"].is_string())) {
             exit_code = -1;
             err_summary = Some("Missing snapshot evidence".into());
         }

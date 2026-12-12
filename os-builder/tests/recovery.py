@@ -137,6 +137,17 @@ def create():
                RESTIC_PASSWORD_FILE=str(agent / "backup-keys" / (dest["keyId"]+".key")))
     assert subprocess.run(["python3",helper],env=env,input=b'{"op":"mount","kind":"usb"}').returncode != 0
     assert not Path("/mnt/missing/repo").exists()
+    env["RESTIC_REPOSITORY"] = "/DATA/repo"
+    for cursor in (1, None):
+        job = dict(op="drill", kind="local", snapshot=backup["snapshot"], cursor=cursor)
+        evidence = json.loads(run("python3", helper, env=env, input=json.dumps(job).encode()))
+        assert evidence["full"] == (cursor is None)
+        if cursor is not None:
+            assert len(evidence["paths"]) == 1 and evidence["paths"] != drill["paths"]
+        else:
+            assert str(DATA) in evidence["paths"]
+    assert not list((agent/"recovery").glob("*/tmp*"))
+    print("Rotated sample and complete isolated restore verified")
     small = Path("/mnt/tiny")
     small.mkdir()
     run("mount","-t","tmpfs","-o","size=8m","tmpfs",small)
@@ -158,6 +169,9 @@ def recover():
     command = ["python3", ROOT / "tools/restore-home.py", "--bundle", OUT/"bundle.json",
         "--bundle-key", OUT/"pass", "--destination","offline","--key",OUT/"key",
         "--repository",OUT/"repo","--snapshot",(OUT/"snapshot").read_text(),"--output",folder]
+    (OUT / "pass").write_text("incorrect")
+    assert subprocess.run(command, stderr=subprocess.PIPE).returncode != 0 and not folder.exists()
+    (OUT / "pass").write_text(SECRET)
     run(*command)
     inventory = json.loads((folder/"inventory.json").read_text())
     assert inventory["shareAccess"][0][2] == 1 and inventory["proxyRoutes"][0][2] == "internal"
