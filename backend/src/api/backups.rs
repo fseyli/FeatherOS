@@ -1011,8 +1011,22 @@ async fn recovery_inventory(pool: &sqlx::SqlitePool, username: &str) -> Result<V
         .fetch_all(&mut *tx).await?;
     let access: Vec<(String,String,i64,i64,String,String)> = sqlx::query_as(
         "SELECT name,comment,read_only,guest,smb_users,nfs_clients FROM shares").fetch_all(&mut *tx).await?;
-    let destinations: Vec<(String,String,String,i64)> = sqlx::query_as(
-        "SELECT name,kind,target,offsite FROM backup_destinations").fetch_all(&mut *tx).await?;
+    let mut destinations: Vec<(String,String,String,i64)> = sqlx::query_as(
+        "SELECT name,kind,target,offsite FROM backup_destinations ORDER BY id").fetch_all(&mut *tx).await?;
+    for (_, kind, target, _) in &mut destinations {
+        if matches!(kind.as_str(), "local" | "usb") {
+            continue;
+        }
+        // Preserve plain sftp:user@host paths. Other userinfo or URL parameters
+        // may contain passwords or access tokens that belong in an offline vault.
+        let plain_sftp = kind == "sftp" && target.strip_prefix("sftp:")
+            .and_then(|t| t.split_once('@')).is_some_and(|(user,host)| {
+                !host.contains('@') && user.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            });
+        if target.contains(['?', '#']) || (target.contains('@') && !plain_sftp) {
+            *target = "[redacted]".into();
+        }
+    }
     let keys: Vec<(String,String)> = sqlx::query_as("SELECT name,key_id FROM backup_destinations")
         .fetch_all(&mut *tx).await?;
     type Job = (String,String,String,bool,String,i64,i64,i64,bool);
@@ -1083,7 +1097,10 @@ mod tests {
             .connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&db).await.unwrap();
         sqlx::raw_sql("INSERT INTO backup_destinations(name,kind,target,key_id,created_at)
-            VALUES ('home','local','/DATA/repo','dest_key',1);
+            VALUES ('home','local','/DATA/repo','dest_key',1),
+            ('peer','feather','rest:https://user:PRIVATE_FIXTURE@host/repo','peer_key',1),
+            ('bucket','s3','s3:https://example.org/b?token=PRIVATE_FIXTURE','bucket_key',1),
+            ('remote','sftp','sftp:home@host:/repo','remote_key',1);
             INSERT INTO shares(name,path,read_only,smb_users,created_at)
             VALUES ('photos','/DATA/photos',1,'[]',1);
             INSERT INTO proxy_routes(domain,upstream,tls,created_at)
@@ -1098,7 +1115,10 @@ mod tests {
         assert_eq!(payload["shares"][0][1],"/DATA/photos");
         assert_eq!(payload["shareAccess"][0][2],1);
         assert_eq!(payload["proxyRoutes"][0][2],"internal");
-        assert_eq!(payload["repositoryKeys"][0][1],"dest_key");
+        assert!(payload["repositoryKeys"].as_array().unwrap().iter().any(|row| row[1]=="dest_key"));
+        assert_eq!(payload["backupDestinations"][1][2],"[redacted]");
+        assert_eq!(payload["backupDestinations"][2][2],"[redacted]");
+        assert_eq!(payload["backupDestinations"][3][2],"sftp:home@host:/repo");
         assert_eq!(payload["backupJobs"][0][1],"home");
         let now = 100*86400;
         let (first,second) = tokio::join!(claim_drill(&db,1,now),claim_drill(&db,1,now));

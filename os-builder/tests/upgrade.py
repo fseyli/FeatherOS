@@ -3,7 +3,9 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
+import tarfile
 import subprocess
 import sys
 import tempfile
@@ -85,6 +87,48 @@ def restore(destination):
     assert (dest / "DATA/House/photo").read_bytes() == b"family"
 
 
+def operation(name, **fields):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(15)
+        sock.connect("/run/feather/test.sock")
+        sock.sendall(json.dumps(dict(version=1, op=dict(op=name, **fields))).encode() + b"\n")
+        with sock.makefile("rb") as response:
+            return json.loads(response.readline())
+
+
+def check_agent():
+    from unittest.mock import patch
+    sys.path.insert(0, str(ROOT / "os-builder"))
+    import signing
+
+    assert operation("ping")["event"] == "value"
+    assert operation("run", program="lsblk", args=["-J"], timeout_secs=10)["code"] == 0
+    assert operation("run", program="fixture-not-allowed", args=[], timeout_secs=10)["event"] == "error"
+
+    # This runner has no installed OS or trust store. Only use non-executable fixture bytes.
+    trust = Path("/etc/feather-release-keys")
+    trust.mkdir()
+    with tempfile.TemporaryDirectory() as tmp:
+        signer = Path(tmp) / "signer"
+        with patch.dict(os.environ, REHEARSE="yes"):
+            signing.initialize(signer)
+        (trust / "test.pem").write_bytes((signer / "release.pem").read_bytes())
+        stage = Path(tmp) / "payload"
+        stage.mkdir()
+        for name in ("feather-daemon", "feather-agent", "feather"):
+            (stage / name).write_bytes(name.encode())
+        signing.payload(stage, signer / "private", "0.5.0", "amd64")
+        (stage / "feather-agent").write_bytes(b"modified")
+        archive = STATE / "updates/incoming/test.tar.gz"
+        archive.parent.mkdir(exist_ok=True, parents=True)
+        with tarfile.open(archive, "w:gz") as package:
+            for item in stage.iterdir():
+                package.add(item, arcname=item.name)
+        result = operation("feather_self_update", archive_path=str(archive),
+                           expected_sha256=signing.digest(archive), target_version="0.5.0")
+        assert result["event"] == "error" and "signature" in str(result["error"]), result
+
+
 def exercise():
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.geteuid() == 0
     assert not STATE.exists() and not Path("/DATA").exists()
@@ -111,6 +155,7 @@ def exercise():
         wait(lambda: any(r["status"] == "success" for r in api("backups/overview")["recentRuns"]))
         restore(dest)
     with server(NEW):
+        check_agent()
         assert api("auth/me")["username"] == "owner"
         paths = api("openapi.json")["paths"]
         for name in ("auth/login", "auth/me", "auth/device-token", "sync/check", "sync/chunk",
@@ -123,6 +168,7 @@ def exercise():
         assert upload(pc, "desktop")["done"]
         member = pair("member", "member-phone")["token"]
         viewer = pair("viewer", "viewer-phone")["token"]
+        assert request("auth/status", member)["user"]["username"] == "member"
         assert upload(member, "family-mobile")["done"]
         upload(member, "desktop", 403)
         upload(viewer, "viewer", 403)
@@ -150,6 +196,12 @@ def exercise():
         assert request("auth/me", replacement)["username"] == "owner"
         revoked = pair("owner", "revoked")
         request(f"auth/device-token/{revoked['deviceId']}", pc, method="DELETE")
+        secret = dict(passphrase="test-only-recovery")
+        encrypted = request("backups/recovery-bundle", pc, secret)
+        inventory = request("backups/recovery-bundle/inspect", pc, dict(bundle=encrypted, **secret))
+        assert inventory["backupJobs"][0][0] == "family"
+        for value in ("SECRET_FIXTURE", KEY, pc, old, secret["passphrase"]):
+            assert value not in json.dumps(inventory)
         bundle = request("recovery/support-bundle", pc, {})
         for private in (b"/DATA", b"SECRET_FIXTURE", KEY.encode(), pc.encode(), old.encode()):
             assert private not in bundle

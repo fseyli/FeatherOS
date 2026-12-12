@@ -76,3 +76,100 @@ single-file endpoint retains its 128 MiB limit.
 
 See [recovery qualification](RECOVERY.md) for the test matrix, database
 coverage, offline materials and replacement-host procedure.
+
+## Pre-stable maintenance policy
+
+The proposed maintenance window starts with the first signed v0.5 release.
+This is a planning target, with no guaranteed response time.
+
+| Line | Maintenance target |
+| --- | --- |
+| `main` | Development and qualification. No fixed maintenance period for individual commits. |
+| `release/0.5` when cut | Security, data integrity and upgrade fixes until 90 days after the next minor release. |
+| v0.4 | Upgrade and rollback compatibility baseline through 90 days after the first signed v0.5 release. No general feature backports. |
+| Earlier lines and beta builds | No independent maintenance period. |
+
+Record actual dates with the release notes and review the window before 1.0.
+The v0.4 baseline is commit `bdf6c2450c171aafeb4ecee55b2516e1c62112b0`.
+See [Household access](PRIVACY.md) before migrating member devices.
+
+## Signing and verification
+
+Use a dedicated Ed25519 key pair. Keep the private PEM outside the repository
+and provide its single-line base64 encoding in the Actions secret
+`FEATHER_RELEASE_KEY_B64`. Set the repository variable
+`FEATHER_RELEASE_PUBLIC_KEY_B64` to the single-line base64 public PEM from a
+trusted source. Production jobs check the pair. Restrict publishing and
+access to the signer to trusted release tags. Local packaging takes the
+private key path in `FEATHER_SIGNING_KEY`. A verification-only run uses
+disposable keys and cannot establish production trust.
+
+The Linux update contains signed `release.json` with version, architecture
+and hashes of the three binaries. The agent checks this signature against
+`/etc/feather-release-keys/*.pem` and verifies each binary before execution.
+The release workflow also signs `manifest.json` and `SHA256SUMS.txt`. The
+final signed checksum list covers the ISO, update, installer, companion
+packages, public key, manifest, manifest signature and `sbom.cdx.json`.
+The CycloneDX 1.5 build inventory includes Cargo and npm lockfile entries
+across targets, including build and development dependencies, and explicit
+Android Maven coordinates. It excludes the base OS package list and does
+not resolve Android transitive dependencies.
+
+Obtain the public key independently or confirm its SHA-256 fingerprint
+through a separate trusted channel before relying on a downloaded key.
+Use a clean directory with the complete release set and a separately
+trusted key to verify the assets before writing any installation media.
+
+```sh
+set -e
+for file in manifest.json SHA256SUMS.txt
+do
+  openssl pkeyutl -verify -pubin -rawin -inkey /trusted/release.pem \
+    -in "$file" -sigfile "$file.sig"
+done
+sha256sum --check --strict SHA256SUMS.txt
+```
+
+Provision the key on older hosts before using the signed updater. For
+the first transition from a legacy updater, verify the signed assets
+independently before installation. Older updater code cannot enforce
+the new signature check. The live-build ISO carries the release key.
+RAUC uses its own image trust chain.
+
+### Rotation rehearsal
+
+1. Generate the next pair outside the source tree. Back up the signer securely.
+2. Verify the new fingerprint independently and provision `next.pem` beside
+   the current public key on each host. Check a package from each signer.
+3. Switch the production signer and public pin together. Verify a newly
+   signed package and confirm it reaches all hosts before retiring the old key.
+4. Remove the retired public key from all trust directories. Confirm the
+   old package fails and the new package still passes. Replace old installation
+   media or refresh its trust directory before updates.
+5. Run `python3 os-builder/tests/test_trust.py` to repeat the overlap and
+   retirement checks with throwaway keys. For suspected compromise, revoke
+   the affected key immediately and distribute a replacement independently.
+
+## Database rollback
+
+v0.4 and v0.5 share schema 27. The compatibility workflow restarts the actual
+previous server against the upgraded database and verifies client identities
+and backup restores. An agent-managed rollback compares SQLite schema objects
+and SQLx migration history with the saved fingerprint and checks database
+health. An incompatible or unreadable database blocks the binary rollback.
+
+Before migrating a populated older schema the daemon creates and checks a
+private SQLite copy in `migration-backups/schema-<old>-to-<new>-<id>.sqlite`
+under the data directory. Insufficient space or a failed check stops migration.
+Keep these copies confidential. They contain credentials and personal data.
+Keep a separate [offline recovery set](RECOVERY.md) as well.
+
+If rollback is blocked, isolate the host, stop both services and preserve
+the current database with its WAL and SHM files. Work on a separate copy
+of the matching checkpoint. Check `PRAGMA integrity_check` and the migration
+history, then test the matching server on an isolated host. Restore the
+verified copy with the original database ownership and permissions while
+the services are stopped. Keep stale WAL and SHM files away from that copy.
+Reconcile later account changes, revoke lost devices again, invalidate stale
+sessions and links, and verify a backup restore before reconnecting. Retain
+the saved database until recovery is confirmed.

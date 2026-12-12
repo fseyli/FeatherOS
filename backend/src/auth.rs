@@ -469,7 +469,7 @@ impl FromRequestParts<AppState> for AuthUser {
             if scopes.iter().any(|s| s == "lost") && !matches!(path,"/device/status" | "/device/wiped") {
                 return Err(AppError::Unauthorized);
             }
-            if path.starts_with("/auth/") && !matches!(path,"/auth/me" | "/auth/profile" | "/auth/logout")
+            if path.starts_with("/auth/") && !matches!(path,"/auth/status" | "/auth/me" | "/auth/profile" | "/auth/logout")
                 && !scopes.iter().any(|s|s=="admin") {
                 return Err(AppError::Forbidden("Account management requires a signed-in session".into()));
             }

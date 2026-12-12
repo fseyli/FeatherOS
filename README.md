@@ -109,13 +109,14 @@ dedicate to Feather. An old desktop, a mini PC or a NAS box all work.
 
 ### Option 2: without a monitor (machine already running Debian 13)
 
-Over SSH, run:
+For signed releases starting with v0.5, first [provision the trusted
+release public key](docs/INSTALL.md). Then run the installer over SSH.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/fseyli/FeatherOS/main/os-builder/get-feather.sh | sudo bash
 ```
 
-It downloads the latest release, checks its checksum and installs Docker,
+It downloads the latest release, verifies the signed checksums and installs Docker,
 ZFS, Samba and Feather OS. When it finishes, it prints the address to open.
 Also works on a cloud VM.
 

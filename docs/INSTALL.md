@@ -38,16 +38,22 @@ You can now unplug the monitor and keyboard for good.
 ## Option 2: without a monitor, on a machine that already runs Debian 13
 
 If the machine already runs **Debian 13 (Trixie)**, including a fresh cloud VM
-or a box that came with Debian, you only need SSH:
+or a box that came with Debian, connect over SSH. For signed releases from
+v0.5 onward, obtain the Ed25519 release public key through a trusted channel
+and confirm its fingerprint independently. Copy the verified public PEM to
+the server as `release.pem`. See [release verification](RELEASE.md#signing-and-verification).
+The bootstrap script requires a signed release and a trusted public key.
 
 ```bash
 ssh you@your-server
+sudo install -d -o root -g root -m 0755 /etc/feather-release-keys
+sudo install -o root -g root -m 0644 release.pem /etc/feather-release-keys/release.pem
 curl -fsSL https://raw.githubusercontent.com/fseyli/FeatherOS/main/os-builder/get-feather.sh | sudo bash
 ```
 
 The script:
 1. checks this is Debian 13 on x86-64;
-2. downloads the latest Feather OS release and verifies its SHA-256;
+2. checks the signed checksum list and verifies the update and installer archives,
 3. runs `os-builder/install.sh`, which adds Docker, OpenZFS, Samba, NFS,
    SMART tools, FFmpeg and Tailscale, creates the `/DATA` folders and starts
    the Feather services;
