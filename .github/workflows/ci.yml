@@ -12,6 +12,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check version, release integrity and read-only migration
+        run: |
+          python3 os-builder/tests/test_release.py
+          docker run --rm --privileged --tmpfs /DATA -v "$PWD:/src:ro" -w /src debian:trixie bash -euc '
+            apt-get update
+            apt-get install -y rsync python3
+            bash os-builder/tests/migration.sh
+          '
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -45,4 +54,4 @@ jobs:
       - name: Lint Shell Scripts
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck -S warning os-builder/install.sh os-builder/mkosi/build-image.sh os-builder/mkosi/build-rauc-bundle.sh os-builder/tests/qemu-test.sh os-builder/tests/qemu-rollback-test.sh os-builder/mkosi/slot-hook os-builder/mkosi/state-hook os-builder/mkosi/state-initramfs
+          shellcheck -S warning os-builder/install.sh os-builder/build-iso.sh os-builder/migrate/feather-import.sh os-builder/get-feather.sh os-builder/tests/migration.sh os-builder/tests/android-package.sh os-builder/mkosi/build-image.sh os-builder/mkosi/build-rauc-bundle.sh os-builder/tests/qemu-test.sh os-builder/tests/qemu-rollback-test.sh os-builder/mkosi/slot-hook os-builder/mkosi/state-hook os-builder/mkosi/state-initramfs

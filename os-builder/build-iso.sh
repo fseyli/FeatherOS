@@ -15,7 +15,7 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="0.1.0"
+VERSION="0.2.0"
 ARCH="amd64"
 BINARY=""
 WORK_DIR="$SCRIPT_DIR/build"
@@ -94,6 +94,12 @@ firmware-misc-nonfree
 zfs-dkms
 zfsutils-linux
 smartmontools
+restic
+nftables
+nut-client
+rsync
+python3
+qemu-guest-agent
 # Sharing, media, networking
 samba
 smbclient

@@ -21,7 +21,7 @@ BINARY=""
 MANAGE_NETWORK=0
 IMAGE_MODE=0
 WITH_TAILSCALE=1
-VERSION="0.1.0"
+FEATHER_VERSION="0.2.0"
 
 log()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
@@ -86,9 +86,11 @@ enable_contrib() {
 add_repo() { # name key_url list_line
   local name="$1" key_url="$2" line="$3"
   install -d -m 0755 /etc/apt/keyrings
-  if [[ ! -s "/etc/apt/keyrings/$name.asc" ]]; then
-    curl -fsSL "$key_url" -o "/etc/apt/keyrings/$name.asc"
-    chmod 0644 "/etc/apt/keyrings/$name.asc"
+  local ext=asc
+  if [[ "$key_url" == *.gpg ]]; then ext=gpg; fi
+  if [[ ! -s "/etc/apt/keyrings/$name.$ext" ]]; then
+    curl -fsSL "$key_url" -o "/etc/apt/keyrings/$name.$ext"
+    chmod 0644 "/etc/apt/keyrings/$name.$ext"
   fi
   echo "$line" > "/etc/apt/sources.list.d/$name.list"
 }
@@ -106,7 +108,7 @@ install_packages() {
   if [[ $WITH_TAILSCALE -eq 1 ]]; then
     log "adding the Tailscale repository"
     add_repo tailscale https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg \
-      "deb [signed-by=/etc/apt/keyrings/tailscale.asc] https://pkgs.tailscale.com/stable/debian trixie main"
+      "deb [signed-by=/etc/apt/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/debian trixie main"
   fi
 
   apt-get update
@@ -118,7 +120,7 @@ install_packages() {
     "linux-headers-$ARCH" zfs-dkms zfsutils-linux
     samba smbclient nfs-kernel-server
     caddy smartmontools ffmpeg libvips-tools mesa-va-drivers unzip wireguard-tools
-    restic nftables nut-client
+    restic nftables nut-client rsync python3
     avahi-daemon systemd-resolved
     util-linux iproute2 parted sudo openssh-server acl
   )
@@ -316,7 +318,7 @@ enable_services() {
 # ---------------------------------------------------------------------------
 
 main() {
-  log "Feather OS $VERSION installer ($ARCH, $( [[ $IMAGE_MODE -eq 1 ]] && echo image || echo host ) mode)"
+  log "Feather OS $FEATHER_VERSION installer ($ARCH, $( [[ $IMAGE_MODE -eq 1 ]] && echo image || echo host ) mode)"
   if [[ $IMAGE_MODE -eq 0 ]]; then
     install_packages
   fi

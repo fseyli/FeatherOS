@@ -24,7 +24,7 @@ if [[ "$VERSION" == "latest" ]]; then
   VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
   [[ -n "$VERSION" ]] || die "couldn't find the latest release of $REPO"
 fi
-BASE="https://github.com/$REPO/releases/download/$VERSION"
+BASE="${FEATHER_RELEASE_BASE:-https://github.com/$REPO/releases/download/$VERSION}"
 NAME="feather-os-v${VERSION#v}-linux-${ARCH}.tar.gz"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -35,9 +35,18 @@ curl -fsSL -o "$WORK/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"
 ( cd "$WORK" && grep " $NAME\$" SHA256SUMS.txt | sha256sum -c - ) || die "checksum mismatch: the download is damaged"
 
 say "getting the installer"
-curl -fsSL -o "$WORK/src.tar.gz" "https://github.com/$REPO/archive/refs/tags/$VERSION.tar.gz"
-tar -xzf "$WORK/src.tar.gz" -C "$WORK"
-SRC="$(find "$WORK" -maxdepth 1 -type d -name '*-*' | head -1)"
+if [[ $VERSION == v0.1.0 ]]; then
+  # Legacy releases did not bundle the provisioner.
+  curl -fsSL -o "$WORK/src.tar.gz" "https://github.com/$REPO/archive/refs/tags/$VERSION.tar.gz"
+  mkdir "$WORK/src"
+  tar -xzf "$WORK/src.tar.gz" --strip-components=1 -C "$WORK/src"
+else
+  curl -fsSL -o "$WORK/feather-install.tar.gz" "$BASE/feather-install.tar.gz"
+  ( cd "$WORK" && grep -F '  feather-install.tar.gz' SHA256SUMS.txt | sha256sum -c - ) || die "installer checksum mismatch"
+  mkdir "$WORK/src"
+  tar -xzf "$WORK/feather-install.tar.gz" -C "$WORK/src"
+fi
+SRC="$WORK/src"
 mkdir -p "$WORK/bin"
 tar -xzf "$WORK/$NAME" -C "$WORK/bin"
 

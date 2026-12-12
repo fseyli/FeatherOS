@@ -32,7 +32,7 @@ def until(check, timeout=180):
 
 
 class Guest:
-    def __init__(self, work, media):
+    def __init__(self, work, media, *, bios=False, extra=()):
         self.agent = work / "guest.sock"
         self.agent.unlink(missing_ok=True)
         args = ["qemu-system-x86_64", "-machine", "q35", "-m", "4096", "-smp", "2",
@@ -44,6 +44,11 @@ class Guest:
                 "-device", "virtio-serial-pci", "-chardev", f"socket,path={self.agent},server=on,wait=off,id=ga",
                 "-device", "virtserialport,chardev=ga,name=org.qemu.guest_agent.0",
                 "-nic", "user,model=virtio-net-pci"]
+        if bios:
+            # The classic Debian installer also supports a legacy BIOS target.
+            first = args.index("-drive")
+            del args[first:first + 4]
+        args.extend(extra)
         if media:
             # A private overlay allows normal installer writes without touching release media.
             args.extend(["-drive", f"file={media},if=none,format=qcow2,id=installer",
@@ -91,8 +96,8 @@ class Guest:
 
 
 @contextlib.contextmanager
-def boot(work, media=None):
-    guest = Guest(work, media)
+def boot(work, media=None, **options):
+    guest = Guest(work, media, **options)
     try:
         until(lambda: guest.rpc("guest-ping") == {}, timeout=480)
         yield guest
@@ -132,6 +137,8 @@ def login(guest, password, slot):
     until(lambda: guest.api(8080, "v1/health"))
     guest.api(8080, "v1/auth/login", {"username": "owner", "password": password})
     assert guest.api(8080, "v1/auth/me")["username"] == "owner"
+    if slot is None:
+        return
     assert f"rauc.slot={slot}" in guest.run("/usr/bin/cat", "/proc/cmdline").split()
     try:
         until(lambda: guest.run("/usr/bin/systemctl", "show", "-p", "Result", "--value",
@@ -147,7 +154,7 @@ def login(guest, password, slot):
         raise
 
 
-def check_backup(guest, password, digest):
+def check_backup(guest, password, digest, slot="A"):
     def api(path, body=None):
         return guest.api(8080, "v1/backups/" + path, body)
     destination = api("destinations", {"name":"VM restore test","kind":"local",
@@ -158,7 +165,7 @@ def check_backup(guest, password, digest):
         return [r for r in api("overview")["recentRuns"] if r["jobId"] == job["id"] and r["status"] == "success"]
     until(successes, timeout=240)
     guest.run("/usr/bin/systemctl", "restart", "featheros")
-    login(guest, password, "A")
+    login(guest, password, slot)
     # Wait through the scheduler's first post-restart cycle and check its durable claim.
     time.sleep(25)
     assert len(successes()) == 1
@@ -166,6 +173,20 @@ def check_backup(guest, password, digest):
     guest.run("/usr/bin/restic","-r","/DATA/Backups/vm-test","--password-file",key,
               "restore","latest","--verify","--target","/run/vm-restore",timeout=180)
     assert guest.run("/usr/bin/sha256sum","/run/vm-restore/DATA/persistence-test").startswith(digest)
+
+
+def check_tools(guest):
+    guest.run("/bin/sh", "-ec", """
+        restic version
+        rsync --version
+        python3 --version
+        nft list tables
+        docker compose version
+        docker info >/dev/null
+        smartctl --version
+        zpool --version
+        systemctl is-active feather-agent featheros
+    """)
 
 
 def verify(image, bundle, work):
@@ -180,6 +201,7 @@ def verify(image, bundle, work):
         guest.run("/usr/bin/sync")
     with boot(work) as guest:
         login(guest, password, "A")
+        check_tools(guest)
         assert "docker" not in guest.run("/usr/bin/id", "-nG", "feather").split()
         guest.run("/bin/sh", "-ec", "printf feather-release-test > /DATA/persistence-test; sync")
         # Graceful shutdown ensures this is a separate reboot/login test.

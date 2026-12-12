@@ -15,6 +15,12 @@ pub struct WatchFolder {
     pub enabled: bool,
     pub last_sync_at: Option<i64>,
     pub files_synced: u64,
+    #[serde(default)]
+    pub last_attempt_at: Option<i64>,
+    #[serde(default)]
+    pub last_success_at: Option<i64>,
+    #[serde(default)]
+    pub last_result: Option<crate::backup_watcher::FolderSyncReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

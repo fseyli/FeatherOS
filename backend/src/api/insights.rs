@@ -318,7 +318,7 @@ pub async fn protection(_user: AuthUser, State(state): State<AppState>) -> ApiRe
                 .unwrap_or_default()
                 .iter()
                 .any(|s| abs.starts_with(s.trim_end_matches('/')) || Path::new(s) == abs);
-            if covered && last_run.unwrap_or(0) >= fresh && (status == "success" || status == "partial") {
+            if covered && last_run.unwrap_or(0) >= fresh && status == "success" {
                 copies += 1;
                 offsite |= *off == 1;
             }

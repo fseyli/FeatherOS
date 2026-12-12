@@ -597,6 +597,9 @@ fn add_watch_folder(
         enabled: true,
         last_sync_at: None,
         files_synced: 0,
+        last_attempt_at: None,
+        last_success_at: None,
+        last_result: None,
     });
     config::save_config(&cfg).map_err(|e| e.to_string())?;
     state.watcher.refresh(&cfg.watch_folders);
@@ -628,33 +631,41 @@ fn toggle_watch_folder(
 }
 
 async fn run_folder_sync(state: &Arc<AppState>, folder_id: &str) -> Result<FolderSyncReport, String> {
-    let token = config::load_device_token().ok_or_else(|| "Device not paired".to_owned())?;
+    // Watcher and manual runs must not overwrite each other's completion record.
+    static RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = RUN.lock().await;
     let (lan, vpn, device_id, folder) = {
-        let cfg = state.cfg.lock().unwrap_or_else(|e| e.into_inner());
-        let f = cfg
-            .watch_folders
-            .iter()
-            .find(|f| f.id == folder_id)
-            .cloned()
+        let mut cfg = state.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let f = cfg.watch_folders.iter_mut().find(|f| f.id == folder_id)
             .ok_or_else(|| "Watch folder not found".to_owned())?;
-        (cfg.lan_url.clone(), cfg.vpn_url.clone(), cfg.device_id.clone(), f)
+        f.begin_attempt(chrono::Utc::now().timestamp());
+        let folder = f.clone();
+        config::save_config(&cfg).map_err(|err| err.to_string())?;
+        (cfg.lan_url.clone(), cfg.vpn_url.clone(), cfg.device_id.clone(), folder)
     };
-    let ep = discovery::resolve_active_endpoint(&state.http, lan.as_deref(), vpn.as_deref()).await;
-    if ep.route_kind == "offline" || ep.url.is_empty() {
-        return Err("Feather OS server is offline.".into());
-    }
     let _busy = SyncGuard::new(&state.syncing);
-    let report = backup_watcher::sync_folder_once(&state.http, &ep.url, &token, &device_id, &folder).await;
+    let token = config::load_device_token();
+    let ep = discovery::resolve_active_endpoint(&state.http, lan.as_deref(), vpn.as_deref()).await;
+    let report = match token {
+        Some(token) if ep.route_kind != "offline" && !ep.url.is_empty() => {
+            backup_watcher::sync_folder_once(&state.http, &ep.url, &token, &device_id, &folder).await
+        }
+        other => {
+            let mut report = FolderSyncReport::new(&folder);
+            report.error = Some(if other.is_none() { "Device not paired" } else { "Feather OS server is offline." }.into());
+            report.finished_at = chrono::Utc::now().timestamp();
+            report
+        }
+    };
     if let Some(err) = &report.error {
         notify("Backup didn't finish", &format!("{}: {err}", folder.local_path));
     }
     {
         let mut cfg = state.cfg.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = cfg.watch_folders.iter_mut().find(|f| f.id == folder_id) {
-            f.last_sync_at = Some(report.finished_at);
-            f.files_synced = (report.uploaded + report.skipped) as u64;
+            f.finish_attempt(report.clone());
         }
-        let _ = config::save_config(&cfg);
+        config::save_config(&cfg).map_err(|err| err.to_string())?;
     }
     {
         let mut logs = state.last_reports.lock().unwrap_or_else(|e| e.into_inner());
@@ -685,9 +696,7 @@ async fn sync_all_now(state: State<'_, Arc<AppState>>) -> Result<Vec<FolderSyncR
         .collect();
     let mut reports = Vec::new();
     for id in ids {
-        if let Ok(r) = run_folder_sync(&state, &id).await {
-            reports.push(r);
-        }
+        reports.push(run_folder_sync(&state, &id).await?);
     }
     Ok(reports)
 }

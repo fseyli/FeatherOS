@@ -305,7 +305,7 @@ fn build_30_day_history(runs: &[BackupRun], now: i64) -> Vec<DayBucket> {
             "none"
         } else if day_runs.iter().any(|r| r.status == "failed") {
             "failed"
-        } else if day_runs.iter().any(|r| r.status == "partial") {
+        } else if day_runs.iter().any(|r| r.status != "success" || r.finished_at.is_none()) {
             "partial"
         } else {
             "success"
@@ -984,6 +984,24 @@ pub async fn inspect_recovery_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_backup_is_not_a_success() {
+        let mut run = BackupRun {
+            id: 1, job_id: None, destination_id: None, kind: "backup".into(),
+            status: "running".into(), started_at: 100, finished_at: None,
+            bytes_processed: None, snapshot_id: None, summary: None,
+        };
+        for (status, end, expected) in [
+            ("running", None, "partial"), ("partial", Some(103), "partial"),
+            ("failed", Some(104), "failed"), ("success", None, "partial"),
+            ("success", Some(105), "success"),
+        ] {
+            run.status = status.into();
+            run.finished_at = end;
+            assert_eq!(build_30_day_history(std::slice::from_ref(&run), 110)[29].status, expected);
+        }
+    }
 
     #[test]
     fn recovery_bundle_encrypts_and_decrypts_with_argon2_aes_gcm() {

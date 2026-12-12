@@ -17,112 +17,223 @@
 # old server is touched at any point.
 set -Eeuo pipefail
 
-log() { printf '\033[1;32m[feather-import]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
-die() { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || { echo "run as root (sudo)" >&2; exit 1; }
+# Keep the import self-contained for the documented single-file download.
+exec python3 - "$@" <<'PY'
+import argparse
+from collections import defaultdict
+import grp
+import hashlib
+import tempfile
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
 
-BUNDLE="" FROM_DISK="" FROM_SSH="" DRY=0
-MAPS=()
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --bundle) BUNDLE="$2"; shift 2 ;;
-    --from-disk) FROM_DISK="$2"; shift 2 ;;
-    --from-ssh) FROM_SSH="$2"; shift 2 ;;
-    --map) MAPS+=("$2"); shift 2 ;;
-    --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
-    *) die "unknown option $1" ;;
-  esac
-done
-[[ $EUID -eq 0 ]] || die "run as root (sudo)"
-[[ -d "$BUNDLE" && -f "$BUNDLE/SHA256SUMS" ]] || die "--bundle must be the folder feather-export.sh wrote"
-run() { if (( DRY )); then echo "  would run: $*"; else "$@"; fi; }
+parser = argparse.ArgumentParser()
+parser.add_argument("--bundle", type=Path, required=True)
+source = parser.add_mutually_exclusive_group()
+source.add_argument("--from-disk", type=Path)
+source.add_argument("--from-ssh")
+parser.add_argument("--map", action="append", default=[])
+parser.add_argument("--dry-run", action="store_true")
+args = parser.parse_args()
+bundle = args.bundle.resolve(strict=True)
+data = Path("/DATA")
+os.environ["LC_ALL"] = "C"
 
-log "1/6 Checking the bundle is complete"
-( cd "$BUNDLE" && sha256sum -c SHA256SUMS --quiet ) || die "the bundle is damaged or incomplete; export it again"
-platform=$(cat "$BUNDLE/platform.txt" 2>/dev/null || echo docker)
-log "  bundle from: $platform"
 
-# Folder moves for systems that keep data elsewhere than /DATA.
-case "$platform" in
-  umbrel) MAPS+=("/home/umbrel/umbrel/app-data=/DATA/AppData" "/umbrel/app-data=/DATA/AppData") ;;
-  unraid) MAPS+=("/mnt/user/appdata=/DATA/AppData" "/mnt/user=/DATA" "/mnt/cache/appdata=/DATA/AppData") ;;
-  synology) MAPS+=("/volume1/docker=/DATA/AppData" "/volume1=/DATA") ;;
-  truenas)
-    while read -r d; do
-      [[ "$d" =~ ^/mnt/([^/.][^/]*)/ ]] && MAPS+=("/mnt/${BASH_REMATCH[1]}=/DATA")
-    done < "$BUNDLE/data-dirs.txt" ;;
-esac
-mapfile -t MAPS < <(printf '%s\n' "${MAPS[@]}" | awk 'NF && !seen[$0]++')
-target_of() {
-  local p="$1" m
-  for m in "${MAPS[@]}"; do
-    local from="${m%%=*}" to="${m#*=}"
-    if [[ "$p" == "$from" || "$p" == "$from/"* ]]; then echo "$to${p#"$from"}"; return; fi
-  done
-  echo "$p"
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def output(*cmd):
+    return subprocess.check_output(cmd, text=True).strip()
+
+
+def room(path, size):
+    while not path.exists():
+        path = path.parent
+    dev = path.stat().st_dev
+    needed[dev] += size
+    require(shutil.disk_usage(path).free >= needed[dev], f"Insufficient space on {path}")
+
+
+def safe_target(path):
+    require(path.is_relative_to(data) and path != data and path.resolve() == path,
+            f"Map {path} to a directory below /DATA without symlinks")
+    require(not path.is_relative_to(bundle) and not bundle.is_relative_to(path),
+            f"Destination overlaps bundle: {path}")
+    if args.from_disk:
+        require(not path.is_relative_to(disk) and not disk.is_relative_to(path),
+                f"Destination overlaps source: {path}")
+    return path
+
+
+print("1/6 Checking the bundle is complete", flush=True)
+gid = grp.getgrnam("feather").gr_gid
+require(data.is_dir(), "Missing /DATA")
+require(shutil.which("rsync"), "rsync is required")
+if args.from_disk:
+    disk = args.from_disk.resolve(strict=True)
+    require(disk.is_dir(), "Source must be a directory")
+if args.from_ssh:
+    require(shutil.which("ssh") and re.fullmatch(r"[\w.][\w.@-]*", args.from_ssh),
+            "Expected an SSH host or user@host")
+checksum = bundle / "SHA256SUMS"
+subprocess.run(["sha256sum", "--check", "--quiet", "--strict", "SHA256SUMS"], cwd=bundle, check=True)
+key = hashlib.sha256(checksum.read_bytes()).hexdigest()[:24]
+stage = safe_target(data / ".feather-import" / key)
+out = stage / ".feather-mapped"
+dumps = safe_target(data / "Backups/migration-dumps")
+needed = defaultdict(int)
+platform = (bundle / "platform.txt").read_text().strip() if (bundle / "platform.txt").exists() else "docker"
+sources = list(dict.fromkeys(x for x in (bundle / "data-dirs.txt").read_text().splitlines() if x))
+maps = {
+    "umbrel": ["/home/umbrel/umbrel/app-data=/DATA/AppData", "/umbrel/app-data=/DATA/AppData"],
+    "unraid": ["/mnt/user/appdata=/DATA/AppData", "/mnt/user=/DATA", "/mnt/cache/appdata=/DATA/AppData"],
+    "synology": ["/volume1/docker=/DATA/AppData", "/volume1=/DATA"],
+    "truenas": ["/mnt/" + s.split("/")[2] + "=/DATA" for s in sources if s.startswith("/mnt/") and s.count("/") >= 3],
 }
-(( ${#MAPS[@]} )) && { log "  folder moves:"; printf '    %s\n' "${MAPS[@]}"; }
+moves = {}
+for spec in args.map + maps.get(platform, []):
+    old, _, new = spec.partition("=")
+    require(old.startswith("/") and new.startswith("/") and old.rstrip("/"), f"Invalid mapping {spec}")
+    moves.setdefault(old.rstrip("/"), new.rstrip("/"))
+pattern = re.compile(r"(?<![\w./-])(?:" + "|".join(map(re.escape, moves)) + r")(?=/|$|[\s:'\",])") if moves else None
 
-log "2/6 Copying app data folders"
-[[ -n "$FROM_DISK$FROM_SSH" ]] || warn "  no --from-disk or --from-ssh: app data folders are NOT copied (apps will start empty)"
-free_kb=$(df -Pk /DATA 2>/dev/null | awk 'NR==2{print $4}')
-while read -r src; do
-  [[ -z "$src" ]] && continue
-  dst=$(target_of "$src")
-  if [[ -n "$FROM_DISK" ]]; then
-    [[ -e "$FROM_DISK$src" ]] || { warn "  missing on the old disk: $src"; continue; }
-    log "  $src -> $dst ($(du -sh "$FROM_DISK$src" 2>/dev/null | cut -f1))"
-    run mkdir -p "$(dirname "$dst")"
-    run rsync -aHAX --info=progress2 "$FROM_DISK$src/" "$dst/"
-  elif [[ -n "$FROM_SSH" ]]; then
-    log "  $FROM_SSH:$src -> $dst"
-    run mkdir -p "$dst"
-    run rsync -aHAX --info=progress2 -e ssh "$FROM_SSH:$src/" "$dst/"
-  fi
-done < "$BUNDLE/data-dirs.txt"
-[[ -n "$free_kb" ]] && log "  free space on /DATA before copying: $((free_kb / 1024 / 1024)) GB"
 
-log "3/6 Loading images that can't be downloaded again"
-if [[ -f "$BUNDLE/images/local-images.tar.gz" ]]; then
-  if (( DRY )); then echo "  would load $(du -h "$BUNDLE/images/local-images.tar.gz" | cut -f1) of images"; else gzip -dc "$BUNDLE/images/local-images.tar.gz" | docker load; fi
-fi
+def remap(text):
+    return pattern.sub(lambda m: moves[m.group()], text) if pattern else text
 
-log "4/6 Restoring Docker volumes"
-for f in "$BUNDLE"/volumes/*.tar.gz; do
-  [[ -e "$f" ]] || continue
-  v=$(basename "$f" .tar.gz)
-  if docker volume inspect "$v" >/dev/null 2>&1 && [[ -n "$(ls -A "$(docker volume inspect -f '{{.Mountpoint}}' "$v")" 2>/dev/null)" ]]; then
-    warn "  $v already exists and isn't empty; left as it is"; continue
-  fi
-  log "  $v"
-  run docker volume create "$v" >/dev/null
-  (( DRY )) || tar -C "$(docker volume inspect -f '{{.Mountpoint}}' "$v")" -xzf "$f"
-done
 
-log "5/6 Preparing the apps for Migration Center (with the folder moves applied)"
-OUT="$BUNDLE/.feather-mapped"
-run rm -rf "$OUT"
-run mkdir -p "$OUT/compose" "$OUT/standalone" "$OUT/shares"
-if (( ! DRY )); then
-  cp -a "$BUNDLE/compose/." "$OUT/compose/" 2>/dev/null || true
-  cp -a "$BUNDLE/standalone/." "$OUT/standalone/" 2>/dev/null || true
-  cp -a "$BUNDLE/shares/." "$OUT/shares/" 2>/dev/null || true
-  for m in "${MAPS[@]}"; do
-    from="${m%%=*}" to="${m#*=}"
-    grep -rlF "$from" "$OUT" 2>/dev/null | while read -r file; do sed -i "s#${from}#${to}#g" "$file"; done
-  done
-fi
-ls "$BUNDLE/compose" 2>/dev/null | sed 's/^/  compose: /'
-ls "$BUNDLE/standalone" 2>/dev/null | sed 's/\.json$//; s/^/  container: /'
+print("2/6 Preflighting app data, volumes, shares and database dumps", flush=True)
+plans = []
+sync = ["rsync", "-aHAX", "--numeric-ids", "--checksum", "--protect-args"]
+if args.from_ssh:
+    sync.extend(["-e", "ssh"])
+for raw in sources:
+    require(raw.startswith("/") and ".." not in Path(raw).parts, f"Invalid source {raw}")
+    require(args.from_disk or args.from_ssh, "App data requires --from-disk or --from-ssh")
+    dest = safe_target(Path(remap(raw)))
+    for protected in (stage.parent, dumps):
+        require(not dest.is_relative_to(protected) and not protected.is_relative_to(dest),
+                f"Reserved import path: {dest}")
+    if args.from_disk:
+        local = disk / raw.lstrip("/")
+        require(local.resolve().is_relative_to(disk) and local.is_dir(), f"Missing source directory: {local}")
+        src = str(local) + "/"
+    else:
+        src = args.from_ssh + ":" + raw.rstrip("/") + "/"
+    for prev, other in plans:
+        require(dest != other, f"Two sources map to {dest}")
+        require(not dest.is_relative_to(other) and not other.is_relative_to(dest),
+                f"Overlapping destinations: {dest} and {other}")
+    require(not dest.exists() or dest.is_dir(), f"Destination is not a directory: {dest}")
+    # -n creates nothing, even when several destination parents are missing.
+    probe = output(*sync, "--dry-run", "--mkpath", "--stats", "--out-format=%i %n", src, str(dest) + "/")
+    for line in probe.splitlines():
+        if re.match(r"^[<>ch.][^d].{9} ", line) and line[2:11] != "+++++++++":
+            raise SystemExit(f"Existing item differs at {dest}: {line}")
+    total = re.search(r"Total transferred file size: ([\d,]+)", probe)
+    require(total, "rsync did not report transfer size")
+    room(dest, int(total[1].replace(",", "")))
+    plans.append((src, dest))
+    print(f"  {src} -> {dest}", flush=True)
 
-log "6/6 Database dumps"
-if compgen -G "$BUNDLE/databases/*.sql.gz" >/dev/null; then
-  run mkdir -p /DATA/Backups/migration-dumps
-  run cp -a "$BUNDLE"/databases/*.sql.gz /DATA/Backups/migration-dumps/
-  log "  kept in /DATA/Backups/migration-dumps (the volumes already hold the data; these are a safety copy)"
-fi
+metadata = {}
+for part in ("compose", "standalone", "shares"):
+    for f in (bundle / part).rglob("*"):
+        require(not f.is_symlink(), f"Unexpected link: {f}")
+        if f.is_file():
+            target = safe_target(out / f.relative_to(bundle))
+            content = remap(f.read_bytes().decode(errors="surrogateescape")).encode(errors="surrogateescape")
+            require(not target.exists() or target.read_bytes() == content, f"Mapping collision: {target}")
+            metadata[target] = content
+            room(target, len(content))
+dump_files = list((bundle / "databases").glob("*.sql.gz"))
+for f in dump_files:
+    target = safe_target(dumps / f.name)
+    if target.exists():
+        subprocess.run(["cmp", "-s", f, target], check=True)
+    else:
+        room(target, f.stat().st_size)
+images = bundle / "images/local-images.tar.gz"
+volumes = sorted((bundle / "volumes").glob("*.tar.gz"))
+if volumes or images.exists():
+    require(shutil.which("docker"), "Docker is required")
+    docker_root = Path(output("docker", "info", "--format", "{{.DockerRootDir}}"))
+    existing = set(output("docker", "volume", "ls", "-q").splitlines())
+    if images.exists():
+        with tarfile.open(images) as tar:
+            room(docker_root, sum(f.size for f in tar))
+for archive in volumes:
+    name = archive.name[:-7]
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name), f"Invalid volume {name}")
+    with tarfile.open(archive) as tar:
+        size = sum(f.size for f in tar)
+    if name in existing:
+        mount = Path(output("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", name))
+        if any(mount.iterdir()):
+            subprocess.run(["tar", "-C", mount, "--compare", "-zf", archive], check=True)
+            continue
+    room(docker_root, size)
+if args.dry_run:
+    print("Dry run complete. No files copied.")
+    raise SystemExit(0)
 
-log "Done."
-log "Now open Feather → Settings → Migration Center → \"Feather export bundle\" → path: $OUT"
-log "Review each app, import, and start them from Apps. Your old server is unchanged."
+# Never replace an existing file, even if it appeared since preflight.
+for src, dest in plans:
+    subprocess.run([*sync, "--mkpath", "--ignore-existing", "--info=progress2", src, str(dest) + "/"], check=True)
+    diff = output(*sync, "--dry-run", "--itemize-changes", src, str(dest) + "/")
+    require(not diff, f"File or metadata verification failed at {dest}: {diff}")
+
+print("3/6 Loading local images", flush=True)
+if images.exists():
+    subprocess.run(["docker", "load", "--input", images], check=True)
+print("4/6 Restoring and verifying Docker volumes", flush=True)
+for archive in volumes:
+    name = archive.name[:-7]
+    if name not in existing:
+        subprocess.run(["docker", "volume", "create", name], check=True)
+    mount = Path(output("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", name))
+    if not any(mount.iterdir()):
+        subprocess.run(["tar", "-C", mount, "--keep-old-files", "-xzf", archive], check=True)
+    subprocess.run(["tar", "-C", mount, "--compare", "-zf", archive], check=True)
+
+print("5/6 Preparing the apps for Migration Center", flush=True)
+
+
+
+def publish(dest, content):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent) as tmp:
+        if isinstance(content, bytes):
+            tmp.write(content)
+        else:
+            with content.open("rb") as src:
+                shutil.copyfileobj(src, tmp)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        os.fchown(tmp.fileno(), 0, gid)
+        os.fchmod(tmp.fileno(), 0o640)
+        try:
+            os.link(tmp.name, dest)
+        except FileExistsError:
+            pass
+        subprocess.run(["cmp", "-s", tmp.name, dest], check=True)
+
+
+for part in ("compose", "standalone", "shares"):
+    (out / part).mkdir(parents=True, exist_ok=True)
+for path, content in metadata.items():
+    publish(path, content)
+print("6/6 Database dumps", flush=True)
+for f in dump_files:
+    publish(dumps / f.name, f)
+print(f'Now open Feather → Settings → Migration Center → "Feather export bundle" → path: {out}')
+print("Review each app, import, and start them from Apps. Your old server is unchanged.")
+PY

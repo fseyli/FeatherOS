@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -44,6 +44,10 @@ pub struct FolderSyncReport {
     pub bytes_uploaded: u64,
     pub error: Option<String>,
     pub finished_at: i64,
+    #[serde(default)]
+    pub excluded: Vec<String>,
+    #[serde(default)]
+    pub failures: Vec<String>,
 }
 
 fn should_skip_name(name: &str) -> bool {
@@ -71,100 +75,73 @@ pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Scan a local folder into a manifest of `(SyncFileEntry, absolute_path)` pairs.
-pub fn scan_local_manifest(root: &Path) -> anyhow::Result<Vec<(SyncFileEntry, PathBuf)>> {
+#[derive(Default)]
+struct Scan {
+    files: Vec<(SyncFileEntry, PathBuf)>,
+    excluded: Vec<String>,
+    failures: Vec<String>,
+}
+
+fn scan_local_manifest(root: &Path) -> anyhow::Result<Scan> {
     if !root.is_dir() {
         bail!("folder does not exist: {}", root.display());
     }
-    let mut out = Vec::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            e.depth() == 0
-                || e.file_name()
-                    .to_str()
-                    .map(|n| !should_skip_name(n))
-                    .unwrap_or(false)
-        })
-        .flatten()
-    {
+    let mut scan = Scan::default();
+    let mut walker = WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(item) = walker.next() {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(err) => {
+                scan.failures.push(err.to_string());
+                continue;
+            }
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if entry.file_name().to_str().is_some_and(should_skip_name) {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            scan.excluded.push(rel);
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            continue;
+        }
         if !entry.file_type().is_file() {
+            scan.excluded.push(rel);
             continue;
         }
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.len() > MAX_FILE_BYTES {
-            continue;
+        let file = (|| -> anyhow::Result<SyncFileEntry> {
+            let size = entry.metadata()?.len();
+            if size > MAX_FILE_BYTES {
+                bail!("exceeds the 128 MiB single-upload limit");
+            }
+            // A supplied mtime would let the server skip checking the hash.
+            Ok(SyncFileEntry {
+                rel_path: rel.clone(),
+                size,
+                mtime: None,
+                sha256: sha256_file(path)?,
+            })
+        })();
+        match file {
+            Ok(file) => scan.files.push((file, path.to_owned())),
+            Err(err) => scan.failures.push(format!("{rel}: {err}")),
         }
-        let Ok(rel) = entry.path().strip_prefix(root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
-            continue;
-        }
-        let Ok(sha) = sha256_file(entry.path()) else {
-            continue;
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
-        out.push((
-            SyncFileEntry {
-                rel_path: rel_str,
-                size: meta.len(),
-                mtime,
-                sha256: sha,
-            },
-            entry.path().to_path_buf(),
-        ));
     }
-    Ok(out)
+    Ok(scan)
 }
 
-/// Run a full SHA-256 deduplicated delta sync for one watched folder against Feather OS.
-pub async fn sync_folder_once(
-    client: &reqwest::Client,
-    base_url: &str,
-    token: &str,
-    device_id: &str,
-    folder: &WatchFolder,
-) -> FolderSyncReport {
-    let local_root = PathBuf::from(&folder.local_path);
-    let now = chrono::Utc::now().timestamp();
-
-    let manifest = match tokio::task::spawn_blocking(move || scan_local_manifest(&local_root)).await {
-        Ok(Ok(m)) => m,
-        Ok(Err(err)) => {
-            return FolderSyncReport {
-                folder_id: folder.id.clone(),
-                target_folder: folder.target_folder.clone(),
-                checked: 0,
-                uploaded: 0,
-                skipped: 0,
-                bytes_uploaded: 0,
-                error: Some(err.to_string()),
-                finished_at: now,
-            };
-        }
-        Err(err) => {
-            return FolderSyncReport {
-                folder_id: folder.id.clone(),
-                target_folder: folder.target_folder.clone(),
-                checked: 0,
-                uploaded: 0,
-                skipped: 0,
-                bytes_uploaded: 0,
-                error: Some(err.to_string()),
-                finished_at: now,
-            };
-        }
-    };
-
-    if manifest.is_empty() {
-        return FolderSyncReport {
+impl FolderSyncReport {
+    pub fn new(folder: &WatchFolder) -> Self {
+        Self {
             folder_id: folder.id.clone(),
             target_folder: folder.target_folder.clone(),
             checked: 0,
@@ -172,121 +149,135 @@ pub async fn sync_folder_once(
             skipped: 0,
             bytes_uploaded: 0,
             error: None,
-            finished_at: now,
-        };
-    }
-
-    let check_url = format!("{}/api/v1/sync/check", base_url.trim_end_matches('/'));
-    let files_payload: Vec<&SyncFileEntry> = manifest.iter().map(|(e, _)| e).collect();
-    let check_resp = client
-        .post(&check_url)
-        .bearer_auth(token)
-        .timeout(Duration::from_secs(30))
-        .json(&serde_json::json!({
-            "deviceId": device_id,
-            "targetFolder": folder.target_folder,
-            "files": files_payload,
-        }))
-        .send()
-        .await;
-
-    let check_data = match check_resp {
-        Ok(resp) if resp.status().is_success() => match resp.json::<SyncCheckResponse>().await {
-            Ok(d) => d,
-            Err(err) => {
-                return FolderSyncReport {
-                    folder_id: folder.id.clone(),
-                    target_folder: folder.target_folder.clone(),
-                    checked: manifest.len(),
-                    uploaded: 0,
-                    skipped: 0,
-                    bytes_uploaded: 0,
-                    error: Some(format!("Invalid sync check response: {err}")),
-                    finished_at: now,
-                };
-            }
-        },
-        Ok(resp) => {
-            return FolderSyncReport {
-                folder_id: folder.id.clone(),
-                target_folder: folder.target_folder.clone(),
-                checked: manifest.len(),
-                uploaded: 0,
-                skipped: 0,
-                bytes_uploaded: 0,
-                error: Some(format!("Sync check HTTP {}", resp.status())),
-                finished_at: now,
-            };
-        }
-        Err(err) => {
-            return FolderSyncReport {
-                folder_id: folder.id.clone(),
-                target_folder: folder.target_folder.clone(),
-                checked: manifest.len(),
-                uploaded: 0,
-                skipped: 0,
-                bytes_uploaded: 0,
-                error: Some(format!("Server unreachable: {err}")),
-                finished_at: now,
-            };
-        }
-    };
-
-    let by_rel: HashMap<&str, (&SyncFileEntry, &PathBuf)> = manifest
-        .iter()
-        .map(|(e, p)| (e.rel_path.as_str(), (e, p)))
-        .collect();
-
-    let upload_url = format!("{}/api/v1/sync/upload", base_url.trim_end_matches('/'));
-    let mut uploaded = 0usize;
-    let mut bytes_uploaded = 0u64;
-    let mut last_err: Option<String> = None;
-
-    for rel in &check_data.missing_or_modified {
-        let Some((entry, abs_path)) = by_rel.get(rel.as_str()) else {
-            continue;
-        };
-        let Ok(bytes) = tokio::fs::read(abs_path).await else {
-            continue;
-        };
-        let len = bytes.len() as u64;
-        let res = client
-            .post(&upload_url)
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(120))
-            .header("Content-Type", "application/octet-stream")
-            .header("X-Device-Id", device_id)
-            .header("X-Target-Folder", &folder.target_folder)
-            .header("X-Rel-Path", &entry.rel_path)
-            .header("X-Sha256", &entry.sha256)
-            .body(bytes)
-            .send()
-            .await;
-
-        match res {
-            Ok(r) if r.status().is_success() => {
-                uploaded += 1;
-                bytes_uploaded += len;
-            }
-            Ok(r) => {
-                last_err = Some(format!("Upload {} failed (HTTP {})", entry.rel_path, r.status()));
-            }
-            Err(err) => {
-                last_err = Some(format!("Upload {} failed: {err}", entry.rel_path));
-            }
+            finished_at: 0,
+            excluded: Vec::new(),
+            failures: Vec::new(),
         }
     }
 
-    FolderSyncReport {
-        folder_id: folder.id.clone(),
-        target_folder: folder.target_folder.clone(),
-        checked: check_data.checked_count,
-        uploaded,
-        skipped: check_data.up_to_date_count,
-        bytes_uploaded,
-        error: last_err,
-        finished_at: chrono::Utc::now().timestamp(),
+    fn validate(&mut self) {
+        if self.error.is_none() {
+            self.error = self.failures.first().cloned().or_else(|| {
+                (self.uploaded + self.skipped != self.checked)
+                    .then(|| "Incomplete sync result".to_owned())
+            });
+        }
     }
+}
+
+impl WatchFolder {
+    pub fn begin_attempt(&mut self, now: i64) {
+        if let Some(time) = self.last_sync_at.take() {
+            self.last_success_at = Some(time);
+        }
+        self.last_attempt_at = Some(now);
+        self.last_result = None;
+    }
+
+    pub fn finish_attempt(&mut self, mut report: FolderSyncReport) {
+        report.validate();
+        if report.error.is_none() {
+            self.last_sync_at = Some(report.finished_at);
+            self.last_success_at = self.last_sync_at;
+            self.files_synced = report.checked as u64;
+        }
+        self.last_result = Some(report);
+    }
+}
+
+pub async fn sync_folder_once(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    device_id: &str,
+    folder: &WatchFolder,
+) -> FolderSyncReport {
+    let mut report = FolderSyncReport::new(folder);
+    let result = async {
+        let root = PathBuf::from(&folder.local_path);
+        let scan = tokio::task::spawn_blocking(move || scan_local_manifest(&root)).await??;
+        report.excluded = scan.excluded;
+        report.failures = scan.failures;
+        report.checked = scan.files.len();
+        let base = base_url.trim_end_matches('/');
+        for batch in scan.files.chunks(256) {
+            let files: Vec<_> = batch.iter().map(|(file, _)| file).collect();
+            let check = client
+                .post(format!("{base}/api/v1/sync/check"))
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(30))
+                .json(&serde_json::json!({
+                    "deviceId": device_id,
+                    "targetFolder": folder.target_folder,
+                    "files": files,
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<SyncCheckResponse>()
+                .await?;
+            let mut pending: HashMap<_, _> = batch
+                .iter()
+                .map(|(e, p)| (e.rel_path.as_str(), (e, p)))
+                .collect();
+            if check.checked_count != batch.len()
+                || check
+                    .up_to_date_count
+                    .checked_add(check.missing_or_modified.len())
+                    != Some(batch.len())
+            {
+                bail!("Incomplete sync check response");
+            }
+            report.skipped += check.up_to_date_count;
+            for rel in check.missing_or_modified {
+                let (entry, path) = pending
+                    .remove(rel.as_str())
+                    .context("Invalid sync check path")?;
+                let upload = async {
+                    let bytes = tokio::fs::read(path).await?;
+                    if bytes.len() as u64 != entry.size {
+                        bail!("File changed during backup");
+                    }
+                    let receipt = client
+                        .post(format!("{base}/api/v1/sync/upload"))
+                        .bearer_auth(token)
+                        .timeout(Duration::from_secs(120))
+                        .header("Content-Type", "application/octet-stream")
+                        .header("X-Device-Id", device_id)
+                        .header("X-Target-Folder", &folder.target_folder)
+                        .header("X-Rel-Path", &entry.rel_path)
+                        .header("X-Sha256", &entry.sha256)
+                        .body(bytes)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json::<serde_json::Value>()
+                        .await?;
+                    if receipt["stored"] != true
+                        || receipt["sha256"] != entry.sha256
+                        || receipt["bytes"] != entry.size
+                    {
+                        bail!("Invalid upload receipt");
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                match upload {
+                    Ok(()) => {
+                        report.uploaded += 1;
+                        report.bytes_uploaded += entry.size;
+                    }
+                    Err(err) => report.failures.push(format!("{rel}: {err}")),
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    report.error = result.err().map(|err| err.to_string());
+    report.finished_at = chrono::Utc::now().timestamp();
+    report.validate();
+    report
 }
 
 /// Manages active `notify` filesystem watchers for enabled backup folders.
@@ -311,7 +302,9 @@ impl BackupWatcherManager {
             let folder_id = f.id.clone();
             let tx = self.tx.clone();
             let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-                if let Ok(ev) = res && !ev.kind.is_access() {
+                if let Ok(ev) = res
+                    && !ev.kind.is_access()
+                {
                     let _ = tx.send(folder_id.clone());
                 }
             });
@@ -330,8 +323,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attempted_is_not_completed() {
+        let mut folder: WatchFolder = serde_json::from_value(serde_json::json!({
+            "id":"test","localPath":"docs","targetFolder":"docs","enabled":true,
+            "lastSyncAt":10,"filesSynced":5
+        }))
+        .unwrap();
+        folder.begin_attempt(20);
+        assert_eq!(folder.last_sync_at, None);
+        let mut report = FolderSyncReport::new(&folder);
+        report.checked = 2;
+        report.uploaded = 1;
+        report.finished_at = 21;
+        folder.finish_attempt(report);
+        let restored: WatchFolder =
+            serde_json::from_str(&serde_json::to_string(&folder).unwrap()).unwrap();
+        assert_eq!(restored.last_success_at, Some(10));
+        assert_eq!(restored.last_sync_at, None);
+        assert_eq!(restored.files_synced, 5);
+        assert!(restored.last_result.unwrap().error.is_some());
+        folder.begin_attempt(30);
+        let mut report = FolderSyncReport::new(&folder);
+        report.checked = 2;
+        report.skipped = 2;
+        report.finished_at = 31;
+        folder.finish_attempt(report);
+        assert_eq!(folder.last_success_at, Some(31));
+        assert_eq!(folder.last_sync_at, Some(31));
+        assert_eq!(folder.files_synced, 2);
+    }
+
+    #[test]
     fn scans_folder_skips_temp_files_and_hashes_sha256() {
-        let tmp = std::env::temp_dir().join(format!("feather-win-sync-test-{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("feather-win-sync-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("sub")).unwrap();
         std::fs::write(tmp.join("hello.txt"), b"feather-sync").unwrap();
@@ -339,7 +364,13 @@ mod tests {
         std::fs::write(tmp.join("Thumbs.db"), b"ignore").unwrap();
         std::fs::write(tmp.join("draft.tmp"), b"ignore").unwrap();
 
-        let entries = scan_local_manifest(&tmp).unwrap();
+        let large = std::fs::File::create(tmp.join("movie.mp4")).unwrap();
+        large.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let scan = scan_local_manifest(&tmp).unwrap();
+        assert_eq!(scan.excluded.len(), 2);
+        assert_eq!(scan.failures.len(), 1);
+        assert!(scan.failures[0].contains("movie.mp4"));
+        let entries = scan.files;
         assert_eq!(entries.len(), 2);
         let rels: Vec<&str> = entries.iter().map(|(e, _)| e.rel_path.as_str()).collect();
         assert!(rels.contains(&"hello.txt"));
