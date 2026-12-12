@@ -29,11 +29,9 @@ content, mapped Samba paths and database dumps.
 
 The Windows client suite runs with `cargo test --locked --lib` in
 `windows-client/src-tauri` after building the web assets in `windows-client`.
-Two integration tests require a disposable local daemon. Set
-`FEATHER_TEST_BASE`, `FEATHER_TEST_TOKEN` and `FEATHER_TEST_FILE` for that
-test instance. Use a separate empty temporary directory for the Windows
-Cloud Files registration and run with `-- --include-ignored --test-threads=1`.
-The round-trip test writes under `Backups/pc-test/docs`.
+Build the debug daemon and use `python os-builder/tests/companion.py` to set up
+the complete temporary fixture, including the large-file test. Allow at least
+6 GiB of free space for the source, receiver and temporary files.
 
 ## Rehearsal and publication
 
@@ -72,6 +70,9 @@ rehearsal cannot establish signing continuity with a historical APK.
 The Windows watcher stores the most recent attempt, its result and the
 last successful time separately. The existing completion timestamp is
 cleared before starting work and restored only on full success. Excluded
-paths, read errors, failed uploads and oversized files remain distinct
-from unchanged files. The single-file endpoint still limits uploads to
-128 MiB. Resumable Windows transfers are planned for v0.3.
+paths, read errors and failed uploads remain distinct from unchanged files.
+Windows uses the resumable chunk endpoint for all file sizes. The older
+single-file endpoint retains its 128 MiB limit.
+
+See [recovery qualification](RECOVERY.md) for the test matrix, database
+coverage, offline materials and replacement-host procedure.

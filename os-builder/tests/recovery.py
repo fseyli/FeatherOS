@@ -70,6 +70,15 @@ def create():
     os.chown(DATA / "album", 1234, 1235)
     (DATA / "album").chmod(0o640)
     (DATA / "empty").touch()
+    manifest = {}
+    for name, length in (("below", (128<<20)-1), ("above", (128<<20)+1), ("video", (2<<30)+1)):
+        with (DATA / name).open("w+b") as f:
+            f.write(b"first frame")
+            f.seek(length-10)
+            f.write(b"last frame")
+            f.seek(0)
+            manifest[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    (OUT / "manifest").write_text(json.dumps(manifest))
     (STATE / "stacks/app").mkdir(parents=True)
     (STATE / "stacks/app/docker-compose.yml").write_text("services: {}\n")
     postgres(True)
@@ -77,8 +86,8 @@ def create():
     local = DATA / "photos.sqlite"
     with sqlite3.connect(local) as db:
         db.execute("PRAGMA journal_mode=WAL")
-        db.execute("CREATE TABLE photos(id int)")
-        db.execute("INSERT INTO photos VALUES (42)")
+        db.execute("CREATE TABLE photos(id int, written_at INTEGER DEFAULT (unixepoch()))")
+        db.execute("INSERT INTO photos(id) VALUES (42)")
     config = Path("/tmp/feather-test.toml")
     config.write_text('http_bind="127.0.0.1:18187"\nhttps_enabled=false\ncookie_secure=false\n'
                       'data_dir="/var/lib/featheros"\n[agent]\nmode="socket"\nsocket="/run/feather/test.sock"\n')
@@ -103,7 +112,7 @@ def create():
     def write():
         with sqlite3.connect(local) as db:
             while True:
-                db.execute("INSERT INTO photos VALUES (43)")
+                db.execute("INSERT INTO photos(id) VALUES (43)")
                 db.commit()
                 sql("INSERT INTO photos VALUES (43)")
                 time.sleep(.2)
@@ -126,6 +135,22 @@ def create():
     drill = wait(lambda: result("drill"))
     assert drill["snapshot"] == backup["snapshot"] and len(drill["paths"]) == 1
     print("Monthly sample verified", drill)
+    second = api("backups/jobs",dict(name="plain", destinationId=dest["id"],
+        sourcePaths=[str(DATA)],schedule="hourly",appAware=False))
+
+    def second_result():
+        with sqlite3.connect(DB) as db:
+            row = db.execute("SELECT status,summary,evidence FROM backup_runs WHERE job_id=? ORDER BY id DESC LIMIT 1",
+                             (second["id"],)).fetchone()
+        if row and row[0] != "running":
+            assert row[0] == "success", row[1]
+            return json.loads(row[2])
+
+    plain = wait(second_result)
+    assert plain["repository"] == backup["repository"] and plain["apps"] == []
+    folders = api("insights/protection")["folders"]
+    assert next(row for row in folders if row["folder"] == "/House")["copies"] == 1
+    print("Two jobs on one disk, no extra copy or application credit")
     bundle = api("backups/recovery-bundle",dict(passphrase=SECRET))
     (OUT / "bundle.json").write_text(json.dumps(bundle))
     (OUT / "snapshot").write_text(backup["snapshot"])
@@ -163,6 +188,7 @@ def create():
 
 def recover():
     assert not STATE.exists() and not DATA.exists()
+    start = time.monotonic()
     (OUT / "key").write_text(KEY)
     (OUT / "pass").write_text(SECRET)
     folder = Path("/tmp/rebuilt")
@@ -181,6 +207,10 @@ def recover():
     assert hashlib.sha256(album.read_bytes()).digest() == hashlib.sha256(b"family album").digest()
     assert (album.stat().st_uid,album.stat().st_gid,album.stat().st_mode & 0o777) == (1234,1235,0o640)
     assert (tree/"DATA/House/empty").stat().st_size == 0
+    for name,digest in json.loads((OUT/"manifest").read_text()).items():
+        with (tree/"DATA/House"/name).open("rb") as f:
+            assert hashlib.file_digest(f, "sha256").hexdigest() == digest
+    print("Verified empty, 128 MiB boundary and multi-gigabyte restores")
     assert (tree/"var/lib/featheros/stacks/app/docker-compose.yml").is_file()
     postgres(False)
     exports = next(tree.glob("var/lib/feather-agent/recovery/*/exports"))
@@ -202,9 +232,12 @@ def recover():
                     restored.add("config")
                 elif app["source"].endswith("/photos.sqlite"):
                     assert db.execute("SELECT min(id),max(id) FROM photos").fetchone() == (42,43)
+                    latest = db.execute("SELECT MAX(written_at) FROM photos").fetchone()[0]
                     restored.add("sqlite")
     assert restored == {"postgres","sqlite","config"}
-    print("Verified replacement host, configuration, permissions, PostgreSQL and SQLite",report["elapsedSeconds"])
+    print("Verified replacement host, configuration, permissions, PostgreSQL and SQLite")
+    print("Restore and service check seconds",round(time.monotonic()-start,2),
+          "newest recovered SQLite write age in seconds",int(time.time())-latest)
 
 
 if __name__ == "__main__":
